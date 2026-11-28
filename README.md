@@ -598,14 +598,15 @@ policies, and recommends a policy and a replica count, with a cost.
    the real engine.
 3. **Nine routing policies.** Seven are standard: `round-robin`, `least-loaded`,
    `power-of-two`, `consistent-hash-prefix`, `radix-affinity` (pure prefix-affinity),
-   `radix-affinity-balanced` (prefix-affinity with a load term, as production routers do it; its
-   load weight is 1, and `radix-affinity-balanced@16` runs the weight the tables here use) and
-   `session-sticky`. Two are ports of published policies, and you must ask for them by name:
-   `lmetric` (LMetric, OSDI '26: new prefill tokens × batch size, with no weight to tune) and
-   `smetric-local` (SMetric's session rule, arXiv 2607.08565, without its global cache tier; its
-   deadline is the run's first-token target). The ports were written for this repository, so a
-   result from them is not a result about the authors' systems. Each policy is one file, and a new policy is a new file. `--policies all`
-   means the first seven, as in every registered sweep.
+   `radix-affinity-balanced` (prefix-affinity with a load term, as production routers do it) and
+   `session-sticky`. The balanced policy's own load weight is 1. The tables of this page use a
+   weight of 16, which the command takes as `radix-affinity-balanced@16`. Two are ports of
+   published policies, and you must ask for them by name: `lmetric` (LMetric, OSDI '26: new
+   prefill tokens × batch size, with no weight to tune) and `smetric-local` (SMetric's session
+   rule, arXiv 2607.08565, without its global cache tier). Its deadline is the run's first-token
+   target. The ports were written for this repository, so a result from them is not a result
+   about the authors' systems. Each policy is one file, and a new policy is a new file.
+   `--policies all` means the first seven, as in every registered sweep.
 4. **Sweep and recommendation.** It runs policy × replica count (1–8) and compares them on
    hit rate, p95 TTFT and ₹ per 1k successful requests. Then it recommends one configuration and
    says how much better it is than the naive baseline.
