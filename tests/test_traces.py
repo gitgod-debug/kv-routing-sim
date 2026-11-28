@@ -969,3 +969,18 @@ def test_a_number_too_large_to_count_anything_skips_the_record(tmp_path):
     out = list(adapters.get("vllm-jsonl").read(_jsonl(tmp_path, rows), stats=stats))
     assert [r.request_id for r in out] == ["ok"]
     assert stats.skip_reasons == {"invalid_record": 4}
+
+
+def test_what_the_reader_assumed_is_counted_for_the_records_it_keeps(tmp_path):
+    """A record that is skipped for its time must not be counted as one whose answer length was
+    taken from `max_tokens`."""
+    start = 1_780_000_000
+    limit_only = {"request_id": "lost", "timestamp": 0, "prompt_token_ids": list(range(32)),
+                  "max_tokens": 50}
+    rows = [_vllm("a", start), limit_only, {**limit_only, "request_id": "kept",
+                                            "timestamp": start + 1}]
+    stats = TraceStats()
+    out = list(adapters.get("vllm-jsonl").read(_jsonl(tmp_path, rows), stats=stats))
+    assert [r.request_id for r in out] == ["a", "kept"]
+    assert stats.assumed == {"max_tokens_as_output_length": 1}
+    assert stats.skip_reasons == {"timestamp_far_before_the_rest": 1}

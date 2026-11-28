@@ -143,18 +143,19 @@ def printable(text: str) -> str:
 
 def _read_rows(
     path: str | Path, mapper: RecordMapper, block_size: int, salt: int, text_scale: float,
-) -> tuple[list[tuple], TraceStats, dict[str, int]]:
+) -> tuple[list[tuple], TraceStats]:
     """Read every usable record of the file once.
 
     Returns:
-        The rows (timestamp, request id, whether the id is the reader's own, block hashes, prompt
-        tokens, output tokens, session id), what was skipped and assumed, and the totals for the
-        records that gave their prompt as text.
+        The rows and what was skipped. A row is (timestamp, request id, whether the id is the
+        reader's own, block hashes, prompt tokens, output tokens, session id, facts). The facts
+        say what the reader assumed for that record, so that they are counted only for the
+        records that are kept: whether the prompt came as text, the token count the log gave
+        for it and its stand-in tokens, whether `max_tokens` stood in for the answer's length,
+        and whether a count disagreed with the token ids.
     """
     stats = TraceStats()
-    text_totals = {"requests": 0, "with_count": 0, "counted_tokens": 0, "stand_in_tokens": 0}
     rows = []
-
     with open_maybe_gzip(path) as fh:
         for index, line in enumerate(fh):
             line = line.strip()
@@ -238,19 +239,25 @@ def _read_rows(
             if prompt_tokens == 0 or not token_ids or counted == 0:
                 stats.skip("empty_prompt")
                 continue
-            if from_limit:
-                stats.assume("max_tokens_as_output_length")
-            if from_text:
-                text_totals["requests"] += 1
-                if counted is not None:
-                    text_totals["with_count"] += 1
-                    text_totals["counted_tokens"] += counted
-                    text_totals["stand_in_tokens"] += len(token_ids)
-            elif counted is not None and counted != prompt_tokens:
-                stats.assume("prompt_count_differs_from_token_ids")
+            facts = {"text": from_text, "limit": from_limit,
+                     "counted": counted if from_text else None,
+                     "stand_in": len(token_ids) if from_text else 0,
+                     "differs": not from_text and counted is not None
+                     and counted != prompt_tokens}
             rows.append((ts, request_id, automatic, hashes, prompt_tokens, output_tokens,
-                         session_id))
-    return rows, stats, text_totals
+                         session_id, facts))
+    return rows, stats
+
+
+def _text_totals(rows: list[tuple]) -> dict[str, int]:
+    """For the records whose prompt came as text: how many, and the two token totals."""
+    text = [row[7] for row in rows if row[7]["text"]]
+    counted = [f for f in text if f["counted"] is not None]
+    return {"requests": len(text), "with_count": len(counted),
+            "counted_tokens": sum(f["counted"] for f in counted),
+            "stand_in_tokens": sum(f["stand_in"] for f in counted)}
+
+
 
 
 def stream_jsonl(
@@ -276,13 +283,13 @@ def stream_jsonl(
             would be replayed a thousand times slower, so it is refused.
     """
     stats = stats if stats is not None else TraceStats()
-    rows, found, text = _read_rows(path, mapper, block_size, salt, 1.0)
-    scale = 1.0
+    rows, found = _read_rows(path, mapper, block_size, salt, 1.0)
+    text, scale = _text_totals(rows), 1.0
     if text["counted_tokens"] and text["stand_in_tokens"]:
         ratio = text["counted_tokens"] / text["stand_in_tokens"]
         if abs(ratio - 1.0) > TEXT_SCALE_TOLERANCE:
             scale = min(max(ratio, TEXT_SCALE_RANGE[0]), TEXT_SCALE_RANGE[1])
-            rows, found, text = _read_rows(path, mapper, block_size, salt, scale)
+            rows, found = _read_rows(path, mapper, block_size, salt, scale)
 
     if rows:
         largest = max((row[0] for row in rows), key=abs)
@@ -300,8 +307,13 @@ def stream_jsonl(
     stats.skipped_lines += found.skipped_lines
     for reason, n in found.skip_reasons.items():
         stats.skip_reasons[reason] = stats.skip_reasons.get(reason, 0) + n
-    for kind, n in found.assumed.items():
-        stats.assumed[kind] = stats.assumed.get(kind, 0) + n
+    # What the reader assumed is counted for the records that are kept, and no others.
+    for kind, key in (("max_tokens_as_output_length", "limit"),
+                      ("prompt_count_differs_from_token_ids", "differs")):
+        n = sum(1 for row in rows if row[7][key])
+        if n:
+            stats.assumed[kind] = stats.assumed.get(kind, 0) + n
+    text = _text_totals(rows)
     if text["requests"]:
         stats.prompt_text = {
             "requests": text["requests"],
@@ -315,7 +327,7 @@ def stream_jsonl(
     # comparable. The sort is stable, so equal times keep the file's order.
     rows.sort(key=lambda row: row[0])
     taken: dict[str, int] = {}
-    for ts, request_id, automatic, hashes, prompt_tokens, output_tokens, session_id in rows:
+    for ts, request_id, automatic, hashes, prompt_tokens, output_tokens, session_id, _ in rows:
         stats.requests += 1
         yield NormalizedRequest(
             request_id=unique_id(request_id, taken, stats, automatic=automatic),

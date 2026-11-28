@@ -656,7 +656,7 @@ a log with token ids or block hashes.
 
 | Field | What it is |
 |---|---|
-| `timestamp` | When the request arrived, in seconds. Seconds since the epoch, seconds from any start, and ISO 8601 times all work. Milliseconds are refused: read as seconds, they would make the load a thousand times lower |
+| `timestamp` | When the request arrived, in seconds. Seconds since the epoch, seconds from any start, and ISO 8601 times all work. An ISO time without an offset is read as UTC. Epoch milliseconds are refused: read as seconds, they would make the load a thousand times lower. Milliseconds from zero cannot be told from seconds, so check the time span that the report states |
 | `prompt_token_ids` | The prompt as the engine's own token ids, after the chat template. A `prompt` given as text also works, with the caution above. The ids are the prompt: a token count beside them is not used, and the report says when the two differ |
 | `num_generated_tokens` | How many tokens the answer had. A line without it is skipped. If the line has only the request's `max_tokens`, that limit stands in, and the report says so |
 | `session_id` | Optional. Session-sticky routing needs it. Without it each request is a conversation of its own, and the report says so |
