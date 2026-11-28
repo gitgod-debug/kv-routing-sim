@@ -519,3 +519,18 @@ def test_the_command_checks_its_options_and_takes_no_cached_prefix(mock_url, tmp
     assert profile["calibrated"] is True
     points = profile["_source"]["prefill_points"]
     assert points and all(p["uncached_tokens"] == p["prompt_tokens"] for p in points)
+
+
+def test_a_first_token_time_that_does_not_grow_with_the_prompt_is_refused(monkeypatch):
+    """A prefill cost of zero per token would make every prompt as cheap as a cached one. It was
+    written into the profile, with the words "its timings are measured"."""
+    from kv_routing_sim.calib import calibrate as lib
+
+    prefill, decode = _synthetic({0: 1.0, 1: 1.0})
+    flat = [{**p, "ttft_s": 0.05} for p in prefill]
+    monkeypatch.setattr(lib, "measure_prefill", lambda *a, **k: flat)
+    monkeypatch.setattr(lib, "measure_decode", lambda *a, **k: decode)
+    info_line = ('vllm:cache_config_info{block_size="16",num_gpu_blocks="4000"} 1.0\n')
+    with pytest.raises(CalibrationError, match="did not grow with the number of new prompt "
+                                               "tokens.*a wider --prefill-lengths"):
+        calibrate(_Canned(_answers(PREFIX + info_line)), **QUIET)

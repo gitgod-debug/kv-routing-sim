@@ -658,8 +658,9 @@ def calibrate(engine: Engine, *, model: str | None = None, gpu: str | None = Non
     if not f["prefill_per_token_s"] and not f["prefill_attn_s"]:
         raise CalibrationError(
             "the time to first token did not grow with the number of new prompt tokens, so no "
-            "prefill cost can be fitted. That is what an engine does when it finds every prompt "
-            "in its cache. Check that nothing else sends it requests, and run again.")
+            "prefill cost can be fitted. Either the prompt lengths are too close together for a "
+            "difference to show on this engine (give a wider --prefill-lengths), or the engine "
+            "found the prompts in its cache.")
     replicates = fit_replicates(prefill, decode, output_tokens=decode_tokens)
     cells = [r for r in decode if r["valid"]]
     log(f"decode   {f['decode_base_s'] * 1e3:.1f} ms + {f['decode_per_seq_s'] * 1e3:.2f} ms × "
