@@ -1,16 +1,17 @@
 """The `kvsim` command line.
 
+    kvsim generate  --out trace.jsonl --sessions 100 --turns 4 --rate 0.5
     kvsim replay    trace.jsonl --policies all --replicas 1-8 \\
                     --profile t4-qwen3-4b-vllm0.30.0-ctx --cost-model default
-    kvsim generate  --sharing 0.6 --out trace.jsonl
-    kvsim crossover --sharing 0.1,0.3,0.5,0.7,0.9 --rates 4,8,16 --profile <profile.json>
-    kvsim calibrate --engine http://localhost:8000 --out configs/profiles/mine.json
+    kvsim crossover --sharing 0.1,0.3 --rates 0.25,0.5 --profile t4-qwen3-4b-vllm0.30.0-ctx
+    kvsim calibrate --engine http://localhost:8000 --out mine.json
 
 Invalid options fail at startup, before any simulation runs.
 
 Exit codes: 0 for an answer, 1 for an option or an input file that cannot be used, 2 for a command
 line that cannot be parsed and for an engine that could not be measured. `kvsim calibrate` exits
-with 3 when it wrote a profile that is not calibrated.
+with 3 when it wrote a profile that is not calibrated. A command stopped with Ctrl-C exits with
+130.
 """
 
 from __future__ import annotations
@@ -680,9 +681,11 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--policies", default="least-loaded,radix-affinity-balanced,session-sticky",
                    help="comma-separated policy names (default: %(default)s)")
     c.add_argument("--sharing", default="0.1,0.3,0.5,0.7,0.9",
-                   help="shared-prompt shares to try, each from 0 to below 1")
-    c.add_argument("--rates", default="4,8,16,32",
-                   help="loads to try, in new conversations per second")
+                   help="shared-prompt shares to try, each from 0 to below 1 "
+                        "(default: %(default)s). The shared prompt grows with the share: at 0.9 "
+                        "a prompt has about 8,000 tokens")
+    c.add_argument("--rates", default="0.5,1,2,4",
+                   help="loads to try, in new conversations per second (default: %(default)s)")
     c.add_argument("--replicas", type=_whole, default=4,
                    help="the one fleet size every cell runs on (default: %(default)s)")
     c.add_argument("--seeds", type=_whole, default=3,
@@ -750,7 +753,8 @@ def build_parser() -> argparse.ArgumentParser:
     cal.add_argument("--seed", type=_whole, default=None,
                      help="seed of the random prompts (default: a new one each run, so that the "
                           "engine's cache cannot hold them from an earlier run)")
-    cal.add_argument("--timeout", type=_number, default=600.0, help="per-request timeout, seconds")
+    cal.add_argument("--timeout", type=_number, default=600.0,
+                     help="the most that one request may take, in seconds (default: %(default)s)")
     cal.set_defaults(func=cmd_calibrate)
     return parser
 

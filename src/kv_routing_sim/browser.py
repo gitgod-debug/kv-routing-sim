@@ -100,10 +100,11 @@ def reproduce_command(settings: dict[str, Any]) -> str:
                     "--policies", str(settings.get("policies", "all")),
                     "--replicas", str(settings.get("replicas", "1-8")),
                     "--seeds", str(settings.get("seeds", DEFAULTS["seeds"]))]
-    if settings.get("ttft_slo_ms") is not None:
+    # A box left empty is no value, as it is for the run itself.
+    if _given(settings.get("ttft_slo_ms")):
         replay_args += ["--ttft-slo-ms", str(settings["ttft_slo_ms"])]
     replay_args += ["--tpot-slo-ms", str(settings.get("tpot_slo_ms", 100))]
-    if settings.get("gpu_price_per_hour_usd") is not None:
+    if _given(settings.get("gpu_price_per_hour_usd")):
         replay_args += ["--gpu-price-usd", str(settings["gpu_price_per_hour_usd"])]
     if not settings.get("edge_check", True):
         replay_args.append("--no-edge-check")
@@ -122,7 +123,10 @@ def _prepare_traffic(traffic: dict[str, Any],
     if source == "file":
         if not traffic.get("path") or not isinstance(traffic["path"], str):
             raise ConfigError("choose a trace file")
-        return Path(traffic["path"]), traffic.get("format", "vllm-jsonl"), None
+        trace_format = traffic.get("format", "vllm-jsonl")
+        if not isinstance(trace_format, str):
+            raise ConfigError("the trace format must be a name, such as vllm-jsonl")
+        return Path(traffic["path"]), trace_format, None
     params = {
         "n_sessions": _whole(traffic.get("sessions", DEFAULTS["sessions"]), "sessions", least=1),
         "turns_per_session": _whole(traffic.get("turns", DEFAULTS["turns"]), "turns per session",
@@ -191,7 +195,9 @@ def _whole(value: Any, name: str, *, least: int) -> int:
     return int(number)
 
 
+def _given(value: Any) -> bool:
+    return not (value is None or (isinstance(value, str) and not value.strip()))
+
+
 def _optional_number(value: Any, name: str) -> float | None:
-    if value is None or (isinstance(value, str) and not value.strip()):
-        return None
-    return _number(value, name)
+    return _number(value, name) if _given(value) else None

@@ -237,8 +237,11 @@ install, and what they found is fixed here too.
   block) gave hit rates that were far too low. The count set the length of a prompt, the text set
   its blocks, and the tokens in between could never be a hit. With a count twice the text's
   estimate, the same prompt sent three times scored a third where two thirds is right. Now the
-  text is cut into stand-in tokens, and each of them counts as the log's typical ratio of a
-  count to its stand-ins. The ratio is a median, so one wrong count does not move every prompt.
+  text is cut into stand-in tokens, and each of them counts as the same number of real tokens:
+  the sum of the log's counts over the sum of the stand-ins. So the prompt lengths add up to
+  the log's own total. A count that is far from the others is left out of that factor, so one
+  wrong count does not move every prompt. A log that holds two kinds of text, such as prose and
+  ids, gets one factor for both, and the report says how far single prompts are off.
   Tool definitions and tool calls are read as part of the prompt. A long run of characters with
   no space in it, such as Chinese text or a line of JSON, is cut into pieces. Before, such a run
   that grew by one character shared nothing with the run it grew from.
@@ -247,7 +250,15 @@ install, and what they found is fixed here too.
   session id, shows there first.
 - It warns when a log has no session ids, when every request has the same one, and when every
   request has one of its own. In each case `session-sticky` has nothing to keep together. It
-  warns when the same requests are in the log twice, with or without request ids.
+  warns when the same requests are in the log twice, with or without request ids. Repeats are
+  found by the whole prompt, so prompts that differ only at their end are not taken for one.
+- A log that names more than one model in `model` keeps their prompts apart in the cache, as an
+  engine does for the adapters of one model, and the report says so. Before, the adapters of
+  such a log shared one cache.
+- The report says when the session id came from a `user` field, which names a user and not a
+  conversation. It says when text without token counts is in a script without spaces, such as
+  Chinese, where four characters to a token gives far too few tokens. A `usage` block is read
+  in the vLLM format too, and a finer `timestamp` is read before the engine's `created`.
 - It warns when a tenth of the requests or more have the same arrival time as another request.
   A log with times in whole seconds does this. Such requests are replayed at the same instant,
   in the file's order, so the waiting can be longer than it was.
@@ -267,34 +278,61 @@ of a section that lost its indent. `--tpot-slo-ms` now replaces a per-token limi
 model. Before, `--tpot-slo-ms 0` was ignored in that case, though the help said that 0 turns the
 limit off. A target or a price given without a cost model is refused. Before, it was dropped
 without a word, because without a cost model no target is applied at all. The report prints its
-limits as they were given, and says what price the rupees were computed with.
+limits as they were given, and says what price the rupees were computed with. A key written
+twice in a cost model is refused. YAML would keep the last one and say nothing.
+
+**The pick.** `kvsim replay` picked the configuration with the fewest rupees per 1,000 requests
+that met the SLO. Of two fleets that both meet it, the larger one keeps a few more requests
+within it. So a larger fleet could show fewer rupees and be picked, at a higher bill. The
+command now picks the fewest replicas that meet the SLO, and the report says when a larger
+fleet shows fewer rupees. When no fleet meets the SLO, it shows the one closest to both limits.
+Before, it showed the lowest first-token time, which can be the fleet farthest from the
+per-token limit. The line under the table says that each row is a mean over the seeds, and
+meets the SLO only when every seed does. The report warns when the first-token target is long
+against the log, because a fleet that is too small can meet such a target on a short log. The
+results stored in this repository were made by their own scripts, with the rule they
+registered, and are unchanged.
 
 **`kvsim calibrate`.** Every run used the same random prompts. A second run against an engine
 that still held them in its cache timed cached prompts as new ones, and could fit a prefill cost
 of zero. Now every run draws new prompts, and a prompt that should be new and is found in the
 cache stops the run. The command also stops, with the reason, in cases where it wrote a wrong
-profile before: when a proxy holds the stream back and passes the tokens on together, when
-something else sends requests to the engine during the check, when an option contradicts what
-the engine itself reports, and when a request of the decode stage fails. A plan that cannot give
+profile before: when a proxy holds the stream back and passes the tokens on together or a
+buffer at a time, when the requests of one decode cell did not run together, when something
+else sends requests to the engine during the timing or the check, when another engine answers
+some of the requests, when an option contradicts what the engine itself reports, when a request
+of the decode stage fails, and when one slow request spoils the prefill fit. A cell's requests
+do not run together when the engine's batch limit is below the cell. vLLM does not serve that
+limit, so the command assumes 256 unless `--max-num-seqs` is given, and a replay with such a
+profile says that the limit was assumed. A plan that cannot give
 a fit is refused before any timing, not after it. An engine that does not report cached tokens
 for each request must match the total exactly. The command no longer replaces a calibrated
 profile with one that failed its check, and it exits with code 3 in that case, not 1. It takes
-an API key. Ctrl-C ends a run at once, also when the engine has stopped answering.
+an API key. Ctrl-C ends a run at once, also when the engine has stopped answering. A redirect is
+refused, and the key is not sent on to its target. `--timeout` is the most a whole request may
+take. A reader that closes the output, as `| head` does, no longer loses the run. The command
+says how far its timing is.
 
 **The load weight of balanced prefix-affinity.** The tables of this page use a load weight of
 16, the weight the registered tests chose, and the command could only run its own weight, 1. The
 weight now follows the policy's name: `--policies radix-affinity-balanced@16`. With it, the
-command gives the grid's own counts for the cell of the session cost table. The runner page
-offers it as a policy of its own.
+command gives the grid's own counts for the cell of the session cost table. Its rupees differ
+from the table's in the third digit, because the command counts time from the log's first
+request. The runner page offers it as a policy of its own.
 
 **Smaller things.** `kvsim --version`. `smetric-local` uses the run's first-token target as its
-deadline, where it always used 2 s. `kvsim generate` writes a trace as it makes it, so the
-memory it needs grows with the sessions that overlap in time, and no longer with the length of
-the trace. Sessions 5,899 apart no longer share token ids (no stored result used a trace that
-large). `kvsim crossover` hashes its traffic in the
-profile's block size, checks every sharing ratio before it simulates any, and says when a fleet
-only queues. The report can be printed where the output is not UTF-8, as on Windows through a
-pipe. `--block-size` is the profile's unless another is asked for. An option that no routing
+deadline, where it always used 2 s. `kvsim generate` writes a trace as it makes it. It no longer
+holds every prompt of the trace in memory at once, so a long trace needs far less memory, and
+the file is written whole or not at all. Sessions 5,899 apart no longer share token ids (no
+stored result used a trace that large). `kvsim crossover` hashes its traffic in the
+profile's block size, checks every sharing ratio before it simulates any, takes a load weight
+in a policy's name, and says when a fleet only queues. It warns when its prompts are longer
+than the profile was timed on, and its default loads are lower, so that a default run stays
+within what four replicas hold. The report can be printed where the output is not UTF-8, as on
+Windows through a pipe. `--block-size` can be left out: a trace is hashed in the profile's
+block size, and another size is refused. Ctrl-C and a closed output pipe end every command in
+one line. A replay that runs for more than ten seconds says on stderr how far it is. `--out`
+cannot name a file that the command reads. An option that no routing
 policy takes is refused. The source package on PyPI no longer holds the tests: they check the
 results stored in this repository, and run from a clone.
 
@@ -315,7 +353,14 @@ release that derives those results again.
   files have no arrival times between sessions, so its reader sets them. The report says both.
 - Milliseconds counted from zero cannot be told from seconds. The time span in the report's
   first line is the check.
-- Text prompts stay approximate: a log with token ids is exact.
+- Text prompts stay approximate. With token ids the prompts are read exactly. A text log that
+  holds two kinds of text gets one factor: the total is the log's own, and single prompts are
+  off by what the report states.
+- The cache model keeps prompts, not answers. A live engine also keeps the answer it generated,
+  so a follow-up that holds that answer finds more in the cache there. For the conversations of
+  your own log the hit rates here are on the low side, most of all for `session-sticky`, and
+  the report says so. The live checks of this project sent follow-ups with made-up answers, so
+  they did not test this.
 
 </details>
 
@@ -684,10 +729,15 @@ boundary, so prompt text never enters the simulator. `kvsim --version` says whic
 One caution: a log that has text but no token ids (`--format-in openai-log`) is cut into stand-in
 tokens of about four characters. The block boundaries then differ from the engine's, so the hit
 rates are approximate, and the report says so. If the log also has the engine's token counts
-(`usage.prompt_tokens`), the prompt lengths follow those counts: each stand-in token counts as
-the log's typical ratio of a count to its stand-ins, one factor for the whole log. Tool
+(`usage.prompt_tokens`), the prompt lengths add up to those counts: each stand-in token counts
+as the same number of real tokens, one factor for the whole log. The report says when single
+requests are far from that factor, as in a log that holds prose and ids. Tool
 definitions and tool calls are read as part of the prompt. If you can, use a log with token ids
 or block hashes.
+
+A second caution: the cache model keeps prompts, not the answers that the engine generated. A
+live engine has those too, so a follow-up that holds the earlier answer finds more in its cache.
+For conversations the hit rates here are on the low side.
 
 **What your own log needs.** `kvsim replay` reads one request per line. For a vLLM-style log
 (`--format-in vllm-jsonl`, the default), each line is a JSON object with these fields:
@@ -703,7 +753,11 @@ or block hashes.
 Other names are read too: `arrival_time` or `created` for the time, `input` or `input_ids` for
 the prompt, `completion_tokens` for the answer's length, `conversation_id` for the session. The
 report's second line names the fields it read. `text` and `token_ids` are never read as the
-prompt, because in the engine's own responses they hold the answer.
+prompt, because in the engine's own responses they hold the answer. `user_id` is read as the
+session when nothing else names one, and the report then says that it keeps a user's requests
+together, not a conversation's. A `model` field is read too: a log that names several models
+keeps their prompts apart in the cache, and the report says so. If they are separate models,
+split the log, because each has a fleet of its own.
 
 The lines can be in any order. Requests with the same time are replayed at the same instant,
 in the file's order. A log with times in whole seconds has many of them, and the report then

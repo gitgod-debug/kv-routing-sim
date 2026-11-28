@@ -219,8 +219,10 @@ def load_cost_model(spec: str | None) -> CostModel | None:
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
         where = f" (line {mark.line + 1})" if mark is not None else ""
-        raise ConfigError(f"could not read cost model {spec!r}: it is not valid "
-                          f"YAML{where}") from None
+        problem = getattr(exc, "problem", None) or ""
+        # The loader's own refusal says what is wrong. YAML's messages are for YAML's authors.
+        what = problem if problem.startswith("the key ") else "it is not valid YAML"
+        raise ConfigError(f"could not read cost model {spec!r}: {what}{where}") from None
     except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
         raise ConfigError(f"could not read cost model {spec!r}: {exc}") from None
     except RecursionError:

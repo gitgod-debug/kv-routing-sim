@@ -645,3 +645,128 @@ def test_the_report_can_be_printed_where_the_output_is_not_utf8(tmp_path):
     assert done.returncode == 0, done.stderr.decode("utf-8", "replace")[-400:]
     text = done.stdout.decode("utf-8")
     assert "p95 time to first token ≤ 2,000 ms" in text and "₹95.87 a dollar" in text
+
+
+# What the second review found in the command itself.
+
+
+def test_ctrl_c_ends_a_command_in_one_line(small_trace, tmp_path, monkeypatch, capsys):
+    """Every command but calibrate ended in a traceback, and generate left a file cut inside a
+    line."""
+    from kv_routing_sim import cli
+
+    def stopped(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "replay", stopped)
+    assert main(["replay", str(small_trace)]) == 130
+    assert capsys.readouterr().err.strip().splitlines()[-1] == "stopped."
+
+    def half_a_file(self, path):
+        pathlib.Path(path).write_text('{"timestamp": 0, "prompt_tok')
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(AgenticWorkload, "write_jsonl", half_a_file)
+    out = tmp_path / "new.jsonl"
+    assert main(["generate", "--out", str(out), "--sessions", "5"]) == 130
+    assert not out.exists() and not list(tmp_path.glob("new.jsonl*"))
+    # A trace that was there before is still whole.
+    before = small_trace.read_bytes()
+    assert main(["generate", "--out", str(small_trace), "--sessions", "5"]) == 130
+    assert small_trace.read_bytes() == before
+
+
+def test_a_reader_that_closes_the_pipe_ends_the_command_quietly(tmp_path):
+    """`kvsim ... | head` ended in a BrokenPipeError traceback."""
+    import subprocess
+    import sys
+
+    err = tmp_path / "err.txt"
+    script = (f"{sys.executable} -m kv_routing_sim.cli profiles 2>{err} | true; "
+              "echo ${PIPESTATUS[0]}")
+    done = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60,
+                          check=False)
+    assert done.stdout.strip() in ("0", "141")   # 0 when it wrote before the reader had gone
+    assert "Traceback" not in err.read_text() and "BrokenPipe" not in err.read_text()
+
+
+def test_a_long_replay_says_how_far_it_is():
+    """With long answers one run takes a minute and the default sweep is 280 runs. The command
+    printed nothing until the report."""
+    from kv_routing_sim.cli import _duration, _Progress
+
+    progress = _Progress()
+    start = progress._start
+    assert progress.line(start + 12) == "reading the trace: 12 s so far"
+    progress("sweep", 0, 280)
+    began = progress._state[3]
+    assert progress.line(began + 58) == "sweep: the first of 280 runs has taken 58 s so far"
+    progress("sweep", 14, 280)
+    assert progress.line(began + 700) == "sweep: 14 of 280 runs done, about 3.7 hours left"
+    progress("edge", 0, 5)
+    progress("edge", 4, 5)
+    assert progress.line(progress._state[3] + 8).startswith("edge check: 4 of 5 runs done, about")
+    assert [_duration(s) for s in (0, 89, 90, 5399, 5400)] == [
+        "0 s", "89 s", "2 minutes", "90 minutes", "1.5 hours"]
+
+
+def test_crossover_takes_a_load_weight_and_says_when_prompts_are_beyond_the_profile(
+        tmp_path, capsys):
+    """`radix-affinity-balanced@16` passed the check at startup and failed two seconds in. And
+    at a sharing of 0.9 the prompts have 8,000 tokens, four times what the shipped profile was
+    timed on, with no word about it."""
+    out = tmp_path / "x.json"
+    assert main(["crossover", "--policies", "least-loaded,radix-affinity-balanced@16",
+                 "--sharing", "0.9", "--rates", "0.01", "--replicas", "2", "--sessions", "3",
+                 "--seeds", "1", "--profile", "t4-qwen3-4b-vllm0.30.0-ctx",
+                 "--out", str(out)]) == 0
+    row = json.loads(out.read_text())["crossover"][0]
+    assert set(row["p95_by_policy_ms"]) == {"least-loaded", "radix-affinity-balanced@16"}
+    err = capsys.readouterr().err
+    assert "Warning: outside the measured range. At a sharing of 0.9 the prompts have up to" in err
+    assert "this profile was timed on prompts of up to 1,984" in err
+    # Within the measured range nothing is said.
+    assert main(["crossover", "--policies", "least-loaded", "--sharing", "0.1", "--rates",
+                 "0.01", "--replicas", "2", "--sessions", "3", "--seeds", "1", "--profile",
+                 "t4-qwen3-4b-vllm0.30.0-ctx", "--out", str(out)]) == 0
+    assert "outside the measured range" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("args", "message"), [
+    (["crossover", "--seeds", "2000"], "--seeds can be at most 1,000, got 2,000"),
+    (["crossover", "--sessions", "300000000"], "--sessions can be at most 100,000"),
+    (["profiles", "--block-size", "0"], "--block-size must be at least 1"),
+    (["profiles", "--max-num-seqs", "0"], "--max-num-seqs must be at least 1"),
+    (["calibrate", "--out", "x.json", "--check-sessions", "3000000"],
+     "--check-sessions can be at most 10,000"),
+    (["replay", "x.jsonl", "--policies", "radix-affinity-balanced@1e7"],
+     "must be a number above 0 and at most 1,000,000"),
+])
+def test_sizes_have_bounds_that_the_message_names(args, message):
+    with pytest.raises(SystemExit, match=message):
+        main(args)
+
+
+@pytest.mark.parametrize("args", [
+    ["replay", "x.jsonl", "--seeds", "1_0"],
+    ["calibrate", "--out", "x.json", "--reps", "1_0"],
+    ["calibrate", "--out", "x.json", "--timeout", "1_0"],
+    ["generate", "--out", "x.jsonl", "--rate", "1_0"],
+])
+def test_a_number_with_an_underscore_is_not_a_number(args, capsys):
+    """Python reads 1_0 as 10, and no command line means that."""
+    with pytest.raises(SystemExit) as stop:
+        main(args)
+    assert stop.value.code == 2 and "invalid" in capsys.readouterr().err
+
+
+def test_a_cost_model_key_written_twice_is_refused(small_trace, tmp_path):
+    """YAML keeps the last value and says nothing, so the first of two limits was ignored."""
+    from kv_routing_sim import data
+
+    text = data.cost_model().read_text(encoding="utf-8")
+    cost = tmp_path / "cost.yaml"
+    cost.write_text(text.replace("  ttft_p95_ms: 2000\n",
+                                 "  ttft_p95_ms: 2000\n  ttft_p95_ms: 500\n"))
+    with pytest.raises(SystemExit, match="the key 'ttft_p95_ms' is written twice"):
+        main(["replay", str(small_trace), "--cost-model", str(cost)])

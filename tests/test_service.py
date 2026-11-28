@@ -900,3 +900,160 @@ def test_a_measured_profile_that_failed_its_check_says_so_in_every_place(trace, 
     assert recommendation_notes(report.as_dict())[-1].text == warning
     guess = replay(trace, _options(profile=None, **FAST))
     assert recommendation_notes(guess.as_dict())[-1].text.startswith("UNCALIBRATED.")
+
+
+# What the second review found: the pick, and what the report did not say.
+
+
+def test_the_report_says_when_a_larger_fleet_shows_fewer_rupees():
+    """The rupees count only requests within the SLO. Of two fleets that meet it the larger keeps
+    a few more, so on forty replicas its figure can be the lower one. The pick is the smaller
+    fleet, and the table would seem to say otherwise."""
+    def point(n, inr, meets=True):
+        return {"policy": "round-robin", "n_replicas": n, "inr_per_1k_requests": inr,
+                "meets_slo": meets, "p95_ttft_ms": 900.0, "p95_tpot_ms": 80.0,
+                "hit_rate": 0.5, "p50_ttft_ms": 400.0, "load_imbalance": 1.0}
+
+    chosen = point(39, 51.417)
+    report = {"recommendation": {"recommended": chosen, "tied_with": []},
+              "points": [point(38, 50.1, meets=False), chosen, point(40, 51.727),
+                         point(41, 51.360)],
+              "targets": {"gpus_per_instance": 1}}
+    (note,) = [n for n in recommendation_notes(report) if n.text.startswith("Rupees")]
+    assert note.text.startswith("Rupees: round-robin on 41 replicas shows fewer rupees per "
+                                "1,000 requests (51.360 against 51.417)")
+    assert "The pick is the smallest fleet that meets the SLO." in note.text
+    # A fleet that does not meet the SLO, or a smaller one, is no reason for the sentence.
+    report["points"] = [point(38, 50.1, meets=False), chosen, point(40, 51.727)]
+    assert not [n for n in recommendation_notes(report) if n.text.startswith("Rupees")]
+
+
+def test_with_no_fleet_that_meets_the_slo_the_closest_to_both_limits_is_shown():
+    """The per-token limit binds: the first-token time is the same on every fleet, and the
+    lowest of it was the smallest fleet, the one farthest from the limit that binds."""
+    from kv_routing_sim.eval.pareto import Point
+    from kv_routing_sim.eval.recommend import recommend
+
+    def point(n, tpot):
+        return Point(policy="session-sticky", n_replicas=n, hit_rate=0.9, p95_ttft_ms=500.0,
+                     p50_ttft_ms=300.0, inr_per_1k=float("inf"), throughput_rps=1.0,
+                     load_imbalance=1.0, meets_slo=False, calibrated=True, p95_tpot_ms=tpot)
+
+    points = [point(5, 163.4), point(8, 121.0), point(12, 102.9)]
+    old = recommend(points)
+    assert old.chosen.n_replicas == 5 and "showing the lowest-p95 option" in old.reason
+    new = recommend(points, by_fleet=True, limits_ms=(2000.0, 100.0))
+    assert new.chosen.n_replicas == 12
+    assert "NO configuration met" in new.reason and "showing the one closest to it" in new.reason
+    # Without a per-token limit the first-token time decides, then the smaller fleet.
+    assert recommend(points, by_fleet=True, limits_ms=(400.0, None)).chosen.n_replicas == 5
+
+
+def test_the_slo_line_says_that_a_row_is_a_mean_over_the_seeds(trace):
+    report = replay(trace, _options(**{**FAST, "seeds": 3}))
+    assert report.slo.endswith("Each row is the mean over the 3 seeds, and it meets the SLO only "
+                               "when every seed does.")
+    assert "seeds" not in replay(trace, _options(**FAST)).slo
+
+
+def test_a_target_that_is_long_against_the_log_is_said(tmp_path, trace):
+    """A fleet that serves fewer requests than arrive builds a queue. On a log of a minute the
+    queue stays under a target of five minutes, and one replica that served half the load was
+    recommended as "not at the edge"."""
+    rows = [_row(i) for i in range(12)]                        # eleven seconds
+    report = replay(_log(tmp_path, rows), _options(**FAST))
+    (note,) = _notes(report, "Latency target")
+    assert note.warning and note.text.startswith(
+        "Latency target: the first-token target (2.0 s) is long against the log (11 s).")
+    assert not _notes(replay(trace, _options(**FAST)), "Latency target")   # a log of minutes
+    assert _notes(replay(trace, _options(ttft_slo_ms=300_000, **FAST)), "Latency target")
+
+
+def _chat_row(i, text, count, **extra):
+    return {"id": f"q{i}", "timestamp": i * 30.0, "session_id": f"s{i}",
+            "usage": {"prompt_tokens": count, "completion_tokens": 8},
+            "messages": [{"role": "user", "content": text}], **extra}
+
+
+def test_a_text_log_with_two_kinds_of_text_says_how_far_single_prompts_are_off(tmp_path):
+    def stand_ins(text):
+        report = replay(_log(tmp_path, [_chat_row(0, text, 1)], "one.jsonl"),
+                        _options(trace_format="openai-log", **FAST))
+        return report.trace["prompt_text"]["stand_in_tokens"]
+
+    words = [" ".join(f"word{(i * 7 + k) % 91}" for k in range(300)) for i in range(20)]
+    dense = [" ".join(f"{(i * 13 + k) % 97:04x}" for k in range(300)) for i in range(10)]
+    rows = [_chat_row(i, t, stand_ins(t)) for i, t in enumerate(words)]
+    rows += [_chat_row(100 + i, t, 2 * stand_ins(t)) for i, t in enumerate(dense)]
+    report = replay(_log(tmp_path, rows, "mixed.jsonl"),
+                    _options(trace_format="openai-log", **FAST))
+    said = sum(row["usage"]["prompt_tokens"] for row in rows)
+    assert report.trace["traffic"]["prompt_tokens"] == pytest.approx(said, rel=0.005)
+    (note,) = _notes(report, "Prompt text")
+    assert "The counts of single requests lie between 1.00 and 2.00 times their stand-ins, so " \
+        "the log holds kinds of text that a tokenizer cuts differently." in note.text
+    assert "One factor fits them in total only" in note.text
+    assert "the load simulated is" not in note.text      # the total is the log's own
+
+
+def test_text_in_a_script_without_spaces_is_said(tmp_path):
+    """Chinese text without token counts was read at four characters a token, a third of what
+    it is, and the report spoke only of block boundaries."""
+    text = "这是一个用于测试的提示语句子内容" * 40
+    bare = [{k: v for k, v in _chat_row(i, text, 1).items() if k != "usage"} | {"max_tokens": 8}
+            for i in range(6)]
+    report = replay(_log(tmp_path, bare, "zh.jsonl"), _options(trace_format="openai-log", **FAST))
+    note = _notes(report, "Prompt text")[0].text
+    assert "of the text's characters are outside ASCII" in note
+    assert "the prompts without a token count are too short here" in note
+    # With the engine's counts the factor corrects it, and a tokenizer does explain the ratio.
+    counted = [_chat_row(i, text, 600) for i in range(6)]
+    report = replay(_log(tmp_path, counted, "zh2.jsonl"),
+                    _options(trace_format="openai-log", **FAST))
+    note = _notes(report, "Prompt text")[0].text
+    assert "A tokenizer does not explain" not in note
+    assert "Text in a script without spaces, such as Chinese" in note
+    assert "are too short here" not in note
+
+
+def test_several_models_a_user_field_and_follow_ups_are_said(tmp_path):
+    rows = [_row(i, model="adapter-a" if i % 2 else "adapter-b") for i in range(12)]
+    report = replay(_log(tmp_path, rows, "models.jsonl"), _options(**FAST))
+    (note,) = _notes(report, "Models")
+    assert note.warning and note.text.startswith("Models: the log names 2 models.")
+    assert report.trace["assumed"]["models_kept_apart"] == 2
+    assert not _notes(replay(_log(tmp_path, [_row(i, model="one") for i in range(12)],
+                                  "one.jsonl"), _options(**FAST)), "Models")
+    # A user is not a conversation, and the report says which field the session came from.
+    users = [_row(i, session=None, user_id=f"u{i % 3}") for i in range(12)]
+    report = replay(_log(tmp_path, users, "users.jsonl"), _options(**FAST))
+    assert any("the session id was read from `user_id`" in n.text
+               for n in _notes(report, "Sessions"))
+    # The cache model keeps prompts and not answers: said where a session has a follow-up.
+    assert _notes(report, "Answers") and not _notes(report, "Answers")[0].warning
+    alone = [_row(i, session=f"s{i}") for i in range(12)]
+    assert not _notes(replay(_log(tmp_path, alone, "alone.jsonl"), _options(**FAST)), "Answers")
+
+
+def test_a_profile_is_named_and_what_calibrate_assumed_is_repeated(tmp_path, trace):
+    from kv_routing_sim import data
+    from kv_routing_sim.report import render_markdown
+
+    report = replay(trace, _options(**FAST))
+    assert ("Profile: `t4-qwen3-4b-vllm0.30.0-ctx` (Tesla T4, Qwen/Qwen3-4B, vLLM 0.30.0), "
+            "calibrated.") in render_markdown(report.as_dict())
+    assert not _notes(report, "Profile")
+    raw = json.loads(data.profiles()[PROFILE].read_text(encoding="utf-8"))
+    raw["_source"] = {**(raw.get("_source") or {}), "engine": {"assumed": ["max_num_seqs"]}}
+    mine = tmp_path / "mine.json"
+    mine.write_text(json.dumps(raw))
+    report = replay(trace, _options(profile=str(mine), **FAST))
+    (note,) = _notes(report, "Profile")
+    assert note.warning and "its limit on requests in one batch (256) was not read from the " \
+        "engine" in note.text
+    # A profile in which decode takes no time sized every fleet at one replica, without a word.
+    for names in (("prefill_base_s", "prefill_per_token_s", "prefill_attn_s"),
+                  ("decode_base_s", "decode_per_seq_s", "decode_per_ctx_token_s")):
+        mine.write_text(json.dumps({**raw, **dict.fromkeys(names, 0.0)}))
+        with pytest.raises(ConfigError, match="are all 0, so .* would take no time"):
+            replay(trace, _options(profile=str(mine), **FAST))

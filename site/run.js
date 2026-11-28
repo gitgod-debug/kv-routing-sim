@@ -325,9 +325,13 @@
         `1,000 requests that met the target, p95 first token ${milliseconds(chosen.p95_ttft_ms)}` +
         `${perToken}.`;
     } else if (chosen) {
+      // The package shows the configuration closest to both limits, not the lowest first token.
+      const perToken = settings.tpot_slo_ms > 0 && chosen.p95_tpot_ms != null
+        ? `, p95 per token ${milliseconds(chosen.p95_tpot_ms)}` : "";
       $("answer").innerHTML = `No configuration meets the target on up to ${replicas(swept)}. ` +
-        `The lowest p95 first-token latency is ${escapeHtml(labelOf(chosen.policy))} on ` +
-        `${replicas(chosen.n_replicas)}. Try more replicas, a lighter load, or a looser target.`;
+        `The closest is ${escapeHtml(labelOf(chosen.policy))} on ` +
+        `${replicas(chosen.n_replicas)}: p95 first token ${milliseconds(chosen.p95_ttft_ms)}` +
+        `${perToken}. Try more replicas, a lighter load, or a looser target.`;
     } else {
       $("answer").textContent = "No configuration could be simulated.";
     }
