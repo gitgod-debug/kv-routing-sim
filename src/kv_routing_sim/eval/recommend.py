@@ -49,15 +49,25 @@ class Recommendation:
 
 
 def recommend(
-    points: list[Point], *, baseline_policy: str = "round-robin", slo: str = "p95 TTFT SLO"
+    points: list[Point], *, baseline_policy: str = "round-robin", slo: str = "p95 TTFT SLO",
+    gpus_per_instance: int = 1,
 ) -> Recommendation:
     """Pick the cheapest configuration that meets the SLO, else the one with the lowest p95 TTFT.
 
     Args:
         slo: The SLO's name as used in the reason, normally `CostModel.slo_label`.
+        gpus_per_instance: GPUs in one instance of the cost model. With more than one, an
+            instance is paid for whole, so configurations on the same number of instances cost
+            the same to run. The pick is then the fewest instances, and on them the fewest
+            replicas: the rupee gap between such configurations only counts how many requests
+            each kept within the SLO, and must not decide between 5 replicas and 7.
     """
     front = frontier(points)
     calibrated = all(p.calibrated for p in points) and bool(points)
+    whole = gpus_per_instance > 1
+
+    def instances(p: Point) -> int:
+        return -(-p.n_replicas // gpus_per_instance)
 
     if not points:
         return Recommendation(None, None, "no results", None, None, False, 0)
@@ -73,6 +83,12 @@ def recommend(
             "no cost model supplied, so no SLO was applied and no rupee figure was computed — "
             "ranked by p95 TTFT alone. Pass --cost-model to get a cost-ranked recommendation."
         )
+    elif feasible and whole:
+        chosen = min(feasible, key=lambda p: (instances(p), p.n_replicas, p.inr_per_1k,
+                                              p.p95_ttft_ms))
+        reason = f"fewest instances meeting the {slo}, and the fewest replicas on them"
+        ties = tuple(sorted({p.policy for p in feasible
+                             if instances(p) == instances(chosen) and p.policy != chosen.policy}))
     elif feasible:
         chosen = min(feasible, key=lambda p: (p.inr_per_1k, p.n_replicas, p.p95_ttft_ms))
         reason = f"cheapest configuration meeting the {slo}"
@@ -88,11 +104,14 @@ def recommend(
         )
 
     base_candidates = [p for p in points if p.policy == baseline_policy]
-    baseline = (
-        min(base_candidates, key=lambda p: (not p.meets_slo, p.inr_per_1k, p.n_replicas))
-        if base_candidates
-        else None
-    )
+    if not base_candidates:
+        baseline = None
+    elif whole:
+        baseline = min(base_candidates, key=lambda p: (not p.meets_slo, instances(p),
+                                                       p.n_replicas, p.inr_per_1k))
+    else:
+        baseline = min(base_candidates, key=lambda p: (not p.meets_slo, p.inr_per_1k,
+                                                       p.n_replicas))
 
     inr_delta = None
     replica_delta = None

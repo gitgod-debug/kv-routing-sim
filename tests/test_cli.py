@@ -555,3 +555,78 @@ def test_the_help_explains_seeds_and_the_exit_codes(capsys):
     text = " ".join(capsys.readouterr().out.split())
     assert "`kvsim calibrate` exits with 3 when it wrote a profile that is not calibrated" in text
     assert "ADR" not in text
+
+
+# The check of release 0.2.1, first round.
+
+
+def _b32_profile(tmp_path):
+    raw = json.loads(pathlib.Path(CTX_PROFILE).read_text())
+    path = tmp_path / "b32.json"
+    path.write_text(json.dumps({**raw, "block_size": 32, "kv_cache_blocks": 769}))
+    return str(path)
+
+
+def test_crossover_hashes_its_traffic_in_the_profiles_block_size(tmp_path):
+    """It always used 16-token blocks. On a profile of 32-token blocks the cache then held half
+    the tokens it was credited with."""
+    from kv_routing_sim.sim.cost_model import load_profile
+    from kv_routing_sim.sim.engine import run
+
+    profile = load_profile(_b32_profile(tmp_path))
+    rows = crossover_sweep(policies=["round-robin"], sharing_ratios=[0.3], arrival_rates=[0.3],
+                           n_replicas=2, seeds=(0,), n_sessions=20, profile=profile)
+    trace, _ = AgenticWorkload(n_sessions=20, prefix_sharing_ratio=0.3, arrival_rate=0.3,
+                               seed=0, block_size=32).generate()
+    want = run(trace, policy="round-robin", n_replicas=2, seed=0,
+               profile=profile).ttft_percentiles()["p95_ms"]
+    assert rows[0]["p95_by_policy_ms"]["round-robin"] == round(want, 2)
+    assert rows[0]["over_capacity"] is False
+
+
+def test_crossover_checks_every_sharing_ratio_before_it_simulates_any(tmp_path, monkeypatch):
+    """`--sharing 0.3,0.5,0.97` failed at the third value, after the first two had been run."""
+    import importlib
+
+    module = importlib.import_module("kv_routing_sim.eval.sweep")
+    monkeypatch.setattr(module, "run", lambda *a, **k: pytest.fail("a cell was simulated"))
+    with pytest.raises(SystemExit, match="error: at a sharing of 0.97 the longest request has"):
+        main(["crossover", "--sharing", "0.3,0.5,0.97", "--rates", "1", "--profile", CTX_PROFILE])
+
+
+def test_crossover_says_when_the_fleet_only_queues(tmp_path, capsys):
+    out = tmp_path / "x.json"
+    assert main(["crossover", "--sharing", "0.3", "--rates", "16", "--replicas", "1", "--seeds",
+                 "1", "--sessions", "40", "--policies", "round-robin,session-sticky",
+                 "--profile", CTX_PROFILE, "--out", str(out)]) == 0
+    err = capsys.readouterr().err
+    assert "in 1 of 1 cells even the best policy has a p95 time to first token above 10 s" in err
+    assert json.loads(out.read_text())["crossover"][0]["over_capacity"] is True
+
+
+def test_the_report_is_not_written_over_the_trace(tmp_path):
+    trace = tmp_path / "t.jsonl"
+    main(["generate", "--out", str(trace), "--sessions", "5", "--turns", "2"])
+    before = trace.read_bytes()
+    with pytest.raises(SystemExit, match="--out is the trace file itself"):
+        main(["replay", str(trace), "--out", str(trace)])
+    assert trace.read_bytes() == before
+
+
+def test_the_report_can_be_printed_where_the_output_is_not_utf8(tmp_path):
+    """Python on Windows writes redirected output as cp1252, which has no ≤ and no ₹. The
+    whole run ended in a traceback."""
+    import os
+    import subprocess
+    import sys
+
+    trace = tmp_path / "t.jsonl"
+    main(["generate", "--out", str(trace), "--sessions", "5", "--turns", "2"])
+    done = subprocess.run(
+        [sys.executable, "-m", "kv_routing_sim.cli", "replay", str(trace), "--policies",
+         "round-robin", "--replicas", "1", "--seeds", "1", "--profile", CTX_PROFILE,
+         "--cost-model", "default", "--no-edge-check"],
+        capture_output=True, env={**os.environ, "PYTHONIOENCODING": "cp1252"}, check=False)
+    assert done.returncode == 0, done.stderr.decode("utf-8", "replace")[-400:]
+    text = done.stdout.decode("utf-8")
+    assert "p95 time to first token ≤ 2,000 ms" in text and "₹95.87 a dollar" in text

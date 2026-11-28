@@ -22,6 +22,9 @@ from .pareto import Point, to_point
 RunCallback = Callable[[], None]
 """Called once after each simulation run finishes; used to report progress."""
 
+OVER_CAPACITY_MS = 10_000.0
+"""A p95 time to first token above this is a queue, not a latency: the fleet is over capacity."""
+
 
 def sweep(
     trace: Sequence[NormalizedRequest],
@@ -105,7 +108,24 @@ def crossover_sweep(
 
     The sharing axis reports the cross-session sharing the generator achieved, because reuse
     within a session is captured by session-sticky routing anyway and would hide the effect.
+    The traffic is hashed in the profile's block size. A row is marked `over_capacity` when even
+    its winner has a p95 above `OVER_CAPACITY_MS`: there the fleet only queues, and the winner
+    is the policy that queues least.
+
+    Raises:
+        ValueError: a sharing ratio whose prompts one replica of the profile cannot hold. It is
+            raised before any simulation, so that no finished cell is lost.
     """
+    usable = (profile.kv_cache_blocks - 1) * profile.block_size
+    for ratio in sharing_ratios:
+        # One session is enough: every session has prompts of the same lengths.
+        one, _ = AgenticWorkload(n_sessions=1, prefix_sharing_ratio=ratio,
+                                 block_size=profile.block_size, seed=0).generate()
+        longest = max(r.prompt_tokens + r.output_tokens for r in one)
+        if longest > usable:
+            raise ValueError(f"at a sharing of {ratio:g} the longest request has {longest:,} "
+                             f"tokens with its answer, and one replica of this profile holds "
+                             f"{usable:,}. Use a smaller sharing")
     rows: list[dict[str, Any]] = []
     for ratio in sharing_ratios:
         for rate in arrival_rates:
@@ -114,6 +134,7 @@ def crossover_sweep(
                 prefix_sharing_ratio=ratio,
                 arrival_rate=rate,
                 seed=0,
+                block_size=profile.block_size,
             ).generate()
             cell: dict[str, float] = {}
             for policy in policies:
@@ -133,6 +154,7 @@ def crossover_sweep(
                     "n_replicas": n_replicas,
                     "p95_by_policy_ms": {k: round(v, 2) for k, v in cell.items()},
                     "winner_p95": winner,
+                    "over_capacity": cell[winner] > OVER_CAPACITY_MS,
                 }
             )
     return rows

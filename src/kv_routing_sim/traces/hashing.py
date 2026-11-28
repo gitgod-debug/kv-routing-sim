@@ -48,6 +48,10 @@ def chain_hashes(
     return tuple(out)
 
 
+LONGEST_WORD = 16
+"""A run of characters without a space that is longer than this is cut into pieces."""
+
+
 def approx_token_ids(text: str, chars_per_token: float = 4.0) -> list[int]:
     """Return deterministic stand-in token ids for a trace that has text but no token ids.
 
@@ -55,10 +59,24 @@ def approx_token_ids(text: str, chars_per_token: float = 4.0) -> list[int]:
     engine's: shared prefixes are still detected, but the number of shared blocks can be off by one
     at each boundary, which biases the hit rate. Use it only when a trace has no token ids. A real
     tokenizer would pull `transformers` into the core install.
+
+    A word gets one id for each `chars_per_token` characters, all derived from the whole word. A
+    run longer than `LONGEST_WORD` characters with no space in it (Chinese or Japanese text, a
+    URL, a line of JSON) is cut into pieces of `chars_per_token` characters, each with an id of
+    its own. Otherwise a run that grows by one character would change every id in it, and two
+    prompts that share its start would share nothing.
+
+    >>> a = approx_token_ids("x" * 40)
+    >>> approx_token_ids("x" * 40 + "more")[:len(a)] == a
+    True
     """
-    words = text.split()
+    piece = max(1, round(chars_per_token))
     ids: list[int] = []
-    for w in words:
+    for w in text.split():
+        if len(w) > LONGEST_WORD:
+            ids.extend(_h64(w[i:i + piece].encode("utf-8")) % (2**31)
+                       for i in range(0, len(w), piece))
+            continue
         n = max(1, round(len(w) / chars_per_token))
         base = _h64(w.encode("utf-8"))
         ids.extend((base + i) % (2**31) for i in range(n))

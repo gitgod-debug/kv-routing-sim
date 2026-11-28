@@ -358,18 +358,24 @@ def test_the_report_says_what_traffic_it_read(tmp_path, trace):
     log in the wrong time unit shows here first."""
     report = replay(trace, _options(**FAST))
     assert report.trace["traffic"] == {
-        "sessions": 20, "requests_without_session_id": 0,
+        "sessions": 20, "requests_without_session_id": 0, "largest_session": 3,
+        "same_as_an_earlier_request": 0,
         "duration_s": report.trace["traffic"]["duration_s"],
         "prompt_tokens": report.trace["traffic"]["prompt_tokens"], "output_tokens": 60 * 120}
     (line,) = _notes(report, "Traffic read")
     assert not line.warning
+    # It is the first sentence under the answer, and the fields it was read from are the second.
+    first, second = recommendation_notes(report.as_dict())[:2]
+    assert first == line and second.text == (
+        "Fields read: the time from `timestamp`, the prompt from `prompt_token_ids`, the "
+        "answer's length from `num_generated_tokens`, the session from `session_id`.")
     assert line.text.startswith("Traffic read: 60 requests in 20 sessions over ")
     assert f"with {report.trace['traffic']['prompt_tokens']:,} prompt tokens and 7,200 answer " \
         "tokens." in line.text
-    assert "per second)" in line.text
+    assert "requests per second)" in line.text
     # The same kind of requests an hour apart: the sentence names the span in hours.
     slow = replay(_log(tmp_path, [_row(i, ts=3600 * i) for i in range(12)]), _options(**FAST))
-    assert "12 requests in 4 sessions over 11.0 hours (1.1 per hour)" in _notes(
+    assert "12 requests in 4 sessions over 11.0 hours (1.1 requests per hour)" in _notes(
         slow, "Traffic read")[0].text
 
 
@@ -391,8 +397,8 @@ def test_a_log_without_session_ids_says_so_next_to_the_answer(tmp_path):
 
     alone = replay(path, _options(policies="session-sticky", **FAST))
     markdown = render_markdown(alone.as_dict())
-    assert "**session-sticky (here the same as least-loaded: the log has no session ids) on " \
-        in markdown
+    assert "**session-sticky (here the same as least-loaded: no session in the log has a " \
+        "second request) on " in markdown
     assert " replicas** — " in markdown or " 1 replica** — " in markdown
 
 
@@ -417,9 +423,21 @@ def test_one_session_id_for_every_request_and_ids_on_only_some_are_said(tmp_path
 def test_a_log_held_twice_is_said_next_to_the_answer(tmp_path):
     rows = [_row(i) for i in range(12)]
     report = replay(_log(tmp_path, rows + rows), _options(**FAST))
-    (note,) = _notes(report, "Request ids")
-    assert note.warning and "12 requests had an id that an earlier request already had" in note.text
+    (note,) = _notes(report, "Repeated requests")
+    assert note.warning and "12 requests are the same as an earlier one in time, session, " \
+        "prompt and answer length" in note.text
     assert "the same requests twice" in note.text
+    assert not _notes(report, "Request ids")  # one sentence for one fact
+    # Without request ids nothing was renamed, and nothing was said. The content says it now.
+    bare = [{k: v for k, v in row.items() if k != "request_id"} for row in rows]
+    report = replay(_log(tmp_path, bare + bare, "bare.jsonl"), _options(**FAST))
+    assert "12 requests are the same as an earlier one" in _notes(
+        report, "Repeated requests")[0].text
+    # The same id on requests that differ is said as before.
+    other = [{**row, "timestamp": row["timestamp"] + 100} for row in rows]
+    report = replay(_log(tmp_path, rows + other, "ids.jsonl"), _options(**FAST))
+    assert "12 requests had an id that an earlier request already had" in _notes(
+        report, "Request ids")[0].text
 
 
 def test_text_prompts_and_a_count_beside_token_ids_are_said(tmp_path):
@@ -433,8 +451,8 @@ def test_text_prompts_and_a_count_beside_token_ids_are_said(tmp_path):
     (note,) = _notes(report, "Prompt text")
     assert note.warning
     assert "6 of 6 requests gave their prompt as text, not as token ids" in note.text
-    assert "The log's own counts give 9,000 prompt tokens where the text gave 5,022 stand-ins, " \
-        "so each stand-in was counted as 1.79 tokens." in note.text
+    assert "The log's own token counts are typically 1.79 times the stand-ins, so each " \
+        "stand-in was counted as 1.79 tokens and the prompt lengths follow the log." in note.text
     assert "A tokenizer does not explain" not in note.text
     assert report.trace["traffic"]["prompt_tokens"] == pytest.approx(9000, abs=6)
     # Every repeat of the prompt is found whole: five of six prompts are hits.
@@ -518,8 +536,10 @@ def test_a_four_gpu_instance_is_charged_as_instances_not_as_replicas(trace, tmp_
         # Four times the price for each instance, where the one-GPU model pays for n GPUs.
         assert b["inr_per_1k_requests"] == pytest.approx(
             a["inr_per_1k_requests"] * 4 * instances / n, rel=1e-3)
-    assert "holds 4 GPUs and is paid for whole" in four.slo
-    assert "paid for whole" not in one.slo
+    assert "One instance holds 4 GPUs and is paid for whole" in four.cost
+    assert "paid for whole" not in one.cost
+    assert one.cost == ("Cost: rupees per 1,000 requests that met the SLO, at $0.526 an hour for "
+                        "one g4dn.xlarge and ₹95.87 a dollar.")
     assert four.targets["gpus_per_instance"] == 4
     # A price given as an option is the price of one GPU.
     priced = replay(trace, _options(cost_model=_cost_file(tmp_path, gpus=4, price=3.912),
@@ -567,7 +587,7 @@ def test_a_file_with_nothing_usable_says_why_in_words(tmp_path):
     with pytest.raises(ConfigError) as caught:
         replay(path, _options())
     assert str(caught.value) == (
-        f"no usable requests in {str(path)!r}: all 2 record(s) were skipped (2 "
+        f"no usable requests in {str(path)!r}: all 2 records were skipped (2 "
         "json_decode_error). It was read as a vllm-jsonl log. If it is another kind, choose that "
         "format: agentx, bailian, mooncake, openai-log (`--format-in` on the command line).")
     path.write_text("\n\n")
@@ -662,3 +682,179 @@ def test_a_weighted_policy_goes_through_the_spread_and_the_edge_check_under_its_
                        work_dir=pathlib.Path(str(trace)).parent / "page_weight")
     assert "error" not in page
     assert "--policies session-sticky,radix-affinity-balanced@16" in page["command"]
+
+
+# The check of release 0.2.1, first round.
+
+
+def test_a_session_id_that_is_new_on_every_request_is_said(tmp_path):
+    """A request id written into `session_id` gave the answer of a log with no sessions, and no
+    warning: every "session" had one request."""
+    rows = [_row(i, session=f"trace-{i}") for i in range(12)]
+    report = replay(_log(tmp_path, rows), _options(policies="least-loaded,session-sticky", **FAST))
+    (note,) = _notes(report, "Sessions")
+    assert note.warning and "each of the 12 requests has a session id of its own" in note.text
+    by_policy = {(p["policy"], p["n_replicas"]): {k: v for k, v in p.items() if k != "policy"}
+                 for p in report.points}
+    assert by_policy[("session-sticky", 2)] == by_policy[("least-loaded", 2)]
+    assert report.trace["traffic"]["largest_session"] == 1
+
+
+def _mooncake(tmp_path, users=6, turns=3):
+    """Users who each send `turns` requests behind one shared 512-token prompt."""
+    rows = []
+    for user in range(users):
+        for turn in range(turns):
+            rows.append({"timestamp": 1000 * (user * 7 + turn * 50),
+                         "input_length": 512 * (turn + 2), "output_length": 8,
+                         "hash_ids": [1, *(1000 * (user + 1) + k for k in range(turn + 1))]})
+    return _log(tmp_path, rows, "moon.jsonl")
+
+
+def test_sessions_that_a_reader_worked_out_are_said_to_be_worked_out(tmp_path):
+    """The Mooncake format has no session id. Its reader infers the sessions by a rule fitted to
+    the public trace, and the report showed them as if they had been read."""
+    report = replay(_mooncake(tmp_path), _options(trace_format="mooncake", token_scale=1 / 32,
+                                                  **FAST))
+    assert report.trace["traffic"]["sessions_inferred"] is True
+    (note,) = _notes(report, "Sessions")
+    assert note.warning and "this trace format has no session ids" in note.text
+    assert "On a small file, or on a file of another kind, they can be wrong" in note.text
+    assert "that field" not in note.text  # the format has no such field to name
+
+
+def test_an_agentx_replay_says_that_its_arrival_times_are_the_readers_own(tmp_path):
+    sessions = [{"id": f"s{i}", "models": ["m"], "requests": [
+        {"t": 0.0, "type": "n", "model": "m", "in": 128, "out": 8, "hash_ids": [i * 10 + 1, 2]},
+        {"t": 5.0, "type": "n", "model": "m", "in": 192, "out": 8,
+         "hash_ids": [i * 10 + 1, 2, 3]}]} for i in range(4)]
+    path = tmp_path / "agentx.jsonl"
+    path.write_text("".join(json.dumps(s) + "\n" for s in sessions))
+    report = replay(path, _options(trace_format="agentx", **FAST))
+    (note,) = _notes(report, "Arrival times")
+    assert note.warning and "plays 32 sessions at a time and spreads their starts over 600 s" \
+        in note.text
+
+
+def test_a_log_can_come_through_a_pipe(tmp_path, trace):
+    """Some readers read a file twice. A pipe gave them nothing the second time, and the error
+    said that the file had no records."""
+    import os
+    import threading
+
+    text = " ".join(f"word{i % 31}" for i in range(300))
+    rows = [{"id": f"q{i}", "created": float(i), "session_id": "s", "usage": {
+        "prompt_tokens": 900, "completion_tokens": 8},
+        "messages": [{"role": "user", "content": text}]} for i in range(6)]
+    data = "".join(json.dumps(r) + "\n" for r in rows).encode()
+    fifo = tmp_path / "pipe.jsonl"
+    os.mkfifo(fifo)
+
+    def feed():
+        with open(fifo, "wb") as out:
+            out.write(data)
+
+    writer = threading.Thread(target=feed)
+    writer.start()
+    try:
+        report = replay(fifo, _options(trace_format="openai-log", **FAST))
+    finally:
+        writer.join(timeout=10)
+    assert report.trace["requests"] == 6
+    assert report.trace["prompt_text"]["tokens_per_stand_in_token"] > 1  # so it was read twice
+
+
+def test_with_several_gpus_in_an_instance_the_pick_is_the_fewest_instances(trace, tmp_path):
+    """Replica counts on the same instances cost the same to run. The pick between them was
+    made on a rupee gap under 1%, and named 7 replicas where 5 met the target on the same two
+    instances."""
+    from kv_routing_sim.eval.pareto import Point
+    from kv_routing_sim.eval.recommend import recommend
+
+    def point(policy, n, inr, meets=True):
+        return Point(policy=policy, n_replicas=n, hit_rate=0.8, p95_ttft_ms=900.0,
+                     p50_ttft_ms=500.0, inr_per_1k=inr, throughput_rps=1.0, load_imbalance=1.0,
+                     meets_slo=meets, calibrated=True)
+
+    points = [point("round-robin", 5, 14.9, meets=False), point("round-robin", 6, 14.44),
+              point("round-robin", 8, 14.40), point("session-sticky", 5, 14.418),
+              point("session-sticky", 7, 14.40), point("least-loaded", 7, 14.342),
+              point("least-loaded", 9, 21.5)]
+    whole = recommend(points, gpus_per_instance=4)
+    assert (whole.chosen.policy, whole.chosen.n_replicas) == ("session-sticky", 5)
+    assert whole.reason.startswith("fewest instances meeting the")
+    assert whole.tied_with == ("least-loaded", "round-robin")  # all meet on two instances
+    assert (whole.baseline.policy, whole.baseline.n_replicas) == ("round-robin", 6)
+    assert whole.replica_delta == -1
+    # One GPU per instance: the rule every stored result was made with, unchanged.
+    single = recommend(points)
+    assert (single.chosen.policy, single.chosen.n_replicas) == ("least-loaded", 7)
+    assert single.reason.startswith("cheapest configuration meeting the")
+
+    report = replay(trace, _options(
+        cost_model=_cost_file(tmp_path, gpus=4, price=4 * T4_PRICE_USD), replicas="1-6",
+        policies="round-robin,session-sticky", seeds=1, edge_check=False, spread=False,
+        tpot_slo_ms=0))
+    chosen = report.recommendation["recommended"]
+    fewest = min(p["n_replicas"] for p in report.points if p["meets_slo"])
+    assert chosen["n_replicas"] == fewest
+    (note,) = _notes(report, "Instances")
+    assert f"{fewest} replica" in note.text and "of 4 GPUs each" in note.text
+
+
+def test_a_cost_gap_to_a_baseline_that_missed_the_target_is_not_given(trace):
+    """The JSON had a cost delta of -20% against round-robin, beside a note that said there was
+    no cost to compare with."""
+    report = replay(trace, _options(replicas="1", policies="round-robin,session-sticky",
+                                    ttft_slo_ms=1, seeds=1, edge_check=False, spread=False))
+    assert report.recommendation["baseline"]["meets_slo"] is False
+    assert report.recommendation["inr_delta_pct_vs_baseline"] is None
+    assert report.recommendation["replica_delta_vs_baseline"] is None
+    both = replay(trace, _options(replicas="1-6", policies="round-robin,session-sticky",
+                                  tpot_slo_ms=0, seeds=1, edge_check=False, spread=False))
+    if both.recommendation["baseline"]["meets_slo"]:
+        assert both.recommendation["inr_delta_pct_vs_baseline"] is not None
+
+
+def test_a_limit_is_printed_as_it_was_given(trace):
+    """`--tpot-slo-ms 90.6` was printed as "≤ 91 ms" above a row of 90.8 ms that did not meet it."""
+    report = replay(trace, _options(tpot_slo_ms=90.6, ttft_slo_ms=1999.5, **FAST))
+    assert "≤ 1,999.5 ms and p95 time per output token ≤ 90.6 ms" in report.slo
+    assert replay(trace, _options(**FAST)).slo.startswith(
+        "SLO: p95 time to first token ≤ 2,000 ms and p95 time per output token ≤ 100 ms.")
+
+
+def test_the_report_says_what_the_rupees_were_computed_with(trace):
+    """`--gpu-price-usd` left no trace in the Markdown report."""
+    from kv_routing_sim.report import render_markdown
+
+    priced = replay(trace, _options(gpu_price_per_hour_usd=2.5, **FAST))
+    assert priced.cost == ("Cost: rupees per 1,000 requests that met the SLO, at $2.5 an hour "
+                           "for one GPU (`--gpu-price-usd`) and ₹95.87 a dollar.")
+    assert priced.cost in render_markdown(priced.as_dict())
+    assert priced.targets["sku"] == "one GPU (--gpu-price-usd)"
+
+
+def test_the_block_size_is_the_profiles_unless_another_is_asked_for(trace):
+    """`kvsim calibrate` says "Use it: kvsim replay <trace> --profile X". With a profile of
+    32-token blocks that command failed, because the command's own default was 16."""
+    assert replay(trace, _options(**FAST)).profile["block_size"] == 16
+    with pytest.raises(ConfigError, match="block size 32 does not match the profile's block size "
+                                          "16 .*Leave --block-size out"):
+        replay(trace, _options(block_size=32, **FAST))
+
+
+def test_a_measured_profile_that_failed_its_check_says_so_in_every_place(trace, tmp_path):
+    """The JSON had "timings are plausible shapes, not measurements" under `profile`, beside
+    "timings were measured on a live engine" under `recommendation`, and neither in `notes`."""
+    from kv_routing_sim import data
+
+    raw = json.loads(data.profiles()[PROFILE].read_text(encoding="utf-8"))
+    path = tmp_path / "p.json"
+    path.write_text(json.dumps({**raw, "calibrated": False}))
+    report = replay(trace, _options(profile=str(path), **FAST))
+    warning = report.recommendation["WARNING"]
+    assert report.profile["WARNING"] == warning and warning.startswith("NOT CALIBRATED.")
+    assert recommendation_notes(report.as_dict())[-1].text == warning
+    guess = replay(trace, _options(profile=None, **FAST))
+    assert recommendation_notes(guess.as_dict())[-1].text.startswith("UNCALIBRATED.")

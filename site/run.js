@@ -341,7 +341,6 @@
       info.unshift(`The notes below are for ${labelOf(chosen.policy)}, the cheapest of them.`);
     }
     const cautions = result.notes.filter((n) => n.warning).map((n) => n.text);
-    if (rec.WARNING) cautions.push(rec.WARNING);
     if (settings.profile.source === "shipped") {
       cautions.push("Every figure is for a Tesla T4 serving Qwen3-4B. For your hardware, run " +
         "`kvsim calibrate` against your vLLM server and load the profile it writes.");

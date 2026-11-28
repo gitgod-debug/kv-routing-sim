@@ -341,10 +341,10 @@ def test_a_missing_or_impossible_constant_is_named(tmp_path, text, message):
 
 def test_a_file_of_aliases_is_read_in_no_time(tmp_path):
     """Ten levels of YAML aliases name a billion nodes. Each is visited once."""
-    levels = ["a0: &a0 [x, x, x, x, x, x, x, x]"]
-    levels += [f"a{i}: &a{i} [{', '.join([f'*a{i - 1}'] * 8)}]" for i in range(1, 11)]
+    levels = ["  a0: &a0 [x, x, x, x, x, x, x, x]"]
+    levels += [f"  a{i}: &a{i} [{', '.join([f'*a{i - 1}'] * 8)}]" for i in range(1, 11)]
     p = tmp_path / "cost.yaml"
-    p.write_text("\n".join(levels) + "\nfx: {usd_to_inr: 80}\n"
+    p.write_text("note:\n" + "\n".join(levels) + "\nfx: {usd_to_inr: 80}\n"
                  "compute: {sku: a, price_per_hour_usd: 1}\nslo: {ttft_p95_ms: 2000}\n")
     assert CostModel.from_yaml(p).usd_to_inr == 80.0
 
@@ -367,3 +367,28 @@ def test_the_cost_of_a_run_with_a_warm_up_counts_the_whole_run():
     # Every request is within the target here, so the share that met it is the same: all.
     assert max(whole.ttft_ms) < cost.ttft_p95_slo_ms
     assert to_point(half, cost).inr_per_1k == pytest.approx(to_point(whole, cost).inr_per_1k)
+
+
+def test_a_field_of_a_section_at_the_top_of_the_file_is_refused(tmp_path):
+    """The shipped file has `# tpot_p95_ms: 100` as a comment under `slo:`. Uncommented without
+    its indent, the line became a field of the file itself, and was read by nothing."""
+    base = ("fx: {usd_to_inr: 80}\ncompute: {sku: a, price_per_hour_usd: 1}\n"
+            "slo: {ttft_p95_ms: 2000}\n")
+    misplaced = ("tpot_p95_ms is at the top level of the file, where it is not read. It belongs "
+                 "under slo: indent it")
+    unknown = ("owner is not a field of a cost model. The top level holds: schema_version, "
+               "currency, fx, compute, slo, excluded, note")
+    for line, message in (("tpot_p95_ms: 250", misplaced),
+                          ("gpus_per_instance: 4", "It belongs under compute: indent it"),
+                          ("owner: me", unknown)):
+        p = tmp_path / "cost.yaml"
+        p.write_text(base + line + "\n")
+        with pytest.raises(ValueError) as caught:
+            CostModel.from_yaml(p)
+        assert message in str(caught.value)
+    p.write_text(base + "note: mine\nexcluded: [egress]\n")
+    assert CostModel.from_yaml(p).price_per_hour_usd == 1.0
+    # A whole number of hundreds of digits is not a price, and not a traceback.
+    p.write_text(base.replace("price_per_hour_usd: 1", "price_per_hour_usd: " + "9" * 400))
+    with pytest.raises(ValueError, match="compute.price_per_hour_usd is too large to be a number"):
+        CostModel.from_yaml(p)

@@ -9,11 +9,14 @@ end presents the same report in its own way.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import inspect
 import math
+import shutil
+import tempfile
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -82,8 +85,8 @@ SPREAD_UNAVAILABLE = (
     "This profile has no per-repeat fits, so the spread of these replica counts cannot be shown. "
     "For scale: three calibrations of one GPU type all gave a count at 91 of 144 points, the same "
     "one at 62 and within one replica at 86; at 9 more they disagreed on whether the target could "
-    "be held at all. A profile written by `kvsim calibrate` includes its own spread; even then, "
-    "allow one replica more."
+    "be held at all. A profile that `kvsim calibrate` writes with two or more repeats (its "
+    "default is three) includes its own spread; even then, allow one replica more."
 )
 
 NOT_CALIBRATED_WARNING = (
@@ -108,7 +111,8 @@ class ReplayOptions:
     policies: str = "all"
     replicas: str = "1-8"
     seeds: int = 5
-    block_size: int = 16
+    # None is the profile's block size. A value that is not the profile's is refused.
+    block_size: int | None = None
     trace_format: str = "vllm-jsonl"
     cost_model: str | None = None
     profile: str | None = None
@@ -137,6 +141,7 @@ class ReplayReport:
     edge: dict[str, Any] | None
     prompt_range: dict[str, Any] | None = None
     targets: dict[str, Any] | None = None
+    cost: str | None = None
 
     @property
     def calibrated(self) -> bool:
@@ -154,6 +159,7 @@ class ReplayReport:
             "edge": self.edge,
             "prompt_range": self.prompt_range,
             "targets": self.targets,
+            "cost": self.cost,
         }
 
 
@@ -282,7 +288,7 @@ def apply_overrides(
         cost = dataclasses.replace(cost, ttft_p95_slo_ms=float(ttft_slo_ms))
     if gpu_price_per_hour_usd is not None:
         cost = dataclasses.replace(cost, price_per_hour_usd=float(gpu_price_per_hour_usd),
-                                   gpus_per_instance=1)
+                                   gpus_per_instance=1, sku="one GPU (--gpu-price-usd)")
     if tpot_slo_ms is None:
         tpot_from_options = cost.tpot_p95_slo_ms is None
         if tpot_from_options:
@@ -292,6 +298,11 @@ def apply_overrides(
         tpot_from_options = tpot_slo_ms > 0 and float(tpot_slo_ms) != cost.tpot_p95_slo_ms
         cost = dataclasses.replace(cost, tpot_p95_slo_ms=float(tpot_slo_ms) or None)
     return cost, ttft_from_options, tpot_from_options
+
+
+def limit_ms(value: float) -> str:
+    """A limit as it was given: 90.6 is not printed as 91, which a row of 90.8 would then meet."""
+    return f"{value:,.10g}"
 
 
 def describe_slo(
@@ -306,28 +317,40 @@ def describe_slo(
     """
     if cost is None:
         return None
+    first = limit_ms(cost.ttft_p95_slo_ms)
     if cost.tpot_p95_slo_ms is None:
-        sentence = (f"SLO: p95 time to first token ≤ {cost.ttft_p95_slo_ms:,.0f} ms. The time per "
+        sentence = (f"SLO: p95 time to first token ≤ {first} ms. The time per "
                     "output token is shown but not part of it (`--tpot-slo-ms 0`): read these "
                     "replica counts as a lower bound for anything that has to stream at a usable "
                     "speed.")
         if replaced_tpot_slo_ms is not None:
-            sentence += (f" The cost model's own limit of {replaced_tpot_slo_ms:,.0f} ms per "
+            sentence += (f" The cost model's own limit of {limit_ms(replaced_tpot_slo_ms)} ms per "
                          "token was turned off by that option.")
     else:
-        sentence = (f"SLO: p95 time to first token ≤ {cost.ttft_p95_slo_ms:,.0f} ms and p95 time "
-                    f"per output token ≤ {cost.tpot_p95_slo_ms:,.0f} ms.")
+        sentence = (f"SLO: p95 time to first token ≤ {first} ms and p95 time "
+                    f"per output token ≤ {limit_ms(cost.tpot_p95_slo_ms)} ms.")
     if ttft_from_options:
         sentence += " The first-token limit was set with `--ttft-slo-ms`."
     if tpot_from_options and replaced_tpot_slo_ms is not None:
         sentence += (" The per-token limit was set with `--tpot-slo-ms`. It replaces the cost "
-                     f"model's {replaced_tpot_slo_ms:,.0f} ms.")
+                     f"model's {limit_ms(replaced_tpot_slo_ms)} ms.")
     elif tpot_from_options:
         sentence += (" The per-token limit is this command's (`--tpot-slo-ms`; 0 sizes on the "
                      "first token alone); the cost model sets none.")
+    return sentence
+
+
+def describe_cost(cost: CostModel | None, *, price_from_options: bool = False) -> str | None:
+    """State what the rupee figures were computed with, or None when there is no cost model."""
+    if cost is None:
+        return None
+    what = "one GPU (`--gpu-price-usd`)" if price_from_options else f"one {cost.sku}"
+    sentence = ("Cost: rupees per 1,000 requests that met the SLO, at "
+                f"${cost.price_per_hour_usd:g} an hour for {what} and ₹{cost.usd_to_inr:g} a "
+                "dollar.")
     if cost.gpus_per_instance > 1:
-        sentence += (f" Cost: one {cost.sku} instance holds {cost.gpus_per_instance} GPUs and is "
-                     "paid for whole, so the replica count is rounded up to whole instances.")
+        sentence += (f" One instance holds {cost.gpus_per_instance} GPUs and is paid for whole, "
+                     "so the replica count is rounded up to whole instances.")
     return sentence
 
 
@@ -354,8 +377,8 @@ def read_trace(
         if not takes_token_scale(trace_format):
             scalable = sorted(name for name in adapters.REGISTRY if takes_token_scale(name))
             raise ConfigError(f"--token-scale works only with the {', '.join(scalable[:-1])} and "
-                              f"{scalable[-1]} formats. A {trace_format} trace is read at its "
-                              "recorded size.")
+                              f"{scalable[-1]} formats. {a_or_an(trace_format).capitalize()} "
+                              "trace is read at its recorded size.")
         low, high = TOKEN_SCALE_RANGE
         if not (math.isfinite(token_scale) and low <= token_scale <= high):
             raise ConfigError(f"--token-scale must be a number from {low:g} to {high:g}")
@@ -363,8 +386,9 @@ def read_trace(
     stats = TraceStats()
     where = f"could not read trace {str(path)!r}"
     try:
-        trace = list(adapters.get(trace_format).read(str(path), block_size=block_size,
-                                                     stats=stats, **kwargs))
+        with _readable(path) as source:
+            trace = list(adapters.get(trace_format).read(str(source), block_size=block_size,
+                                                         stats=stats, **kwargs))
     except OSError as exc:
         raise ConfigError(f"{where}: {exc}") from None
     except EOFError:  # a compressed file cut short
@@ -378,7 +402,33 @@ def read_trace(
         raise ConfigError(_nothing_usable(path, trace_format, stats))
     info = stats.as_dict()
     info["traffic"] = traffic_summary(trace)
+    if trace_format in SESSIONS_INFERRED:
+        info["traffic"]["sessions_inferred"] = True
+    if stats.fields_read:
+        info["fields_read"] = dict(stats.fields_read)
     return trace, info
+
+
+SESSIONS_INFERRED = frozenset({"mooncake"})
+"""Formats with no session id: their reader works the sessions out, and the report says so."""
+
+
+@contextlib.contextmanager
+def _readable(path: str | Path) -> Iterator[Path]:
+    """Give a path that can be read more than once.
+
+    Some readers read a file twice. A pipe, such as /dev/stdin, can be read once, and the second
+    read would find it empty. It is copied to a file first, which is removed afterwards.
+    """
+    source = Path(path)
+    if not source.exists() or source.is_file() or source.is_dir():
+        yield source
+        return
+    with tempfile.NamedTemporaryFile(suffix="".join(source.suffixes)) as copy:
+        with source.open("rb") as stream:
+            shutil.copyfileobj(stream, copy)
+        copy.flush()
+        yield Path(copy.name)
 
 
 def _nothing_usable(path: str | Path, trace_format: str, stats: TraceStats) -> str:
@@ -387,22 +437,39 @@ def _nothing_usable(path: str | Path, trace_format: str, stats: TraceStats) -> s
         return f"no usable requests in {str(path)!r}: the file has no records"
     reasons = ", ".join(f"{n:,} {reason}" for reason, n in sorted(stats.skip_reasons.items()))
     others = ", ".join(name for name in sorted(adapters.REGISTRY) if name != trace_format)
-    return (f"no usable requests in {str(path)!r}: all {stats.skipped_lines:,} record(s) were "
-            f"skipped ({reasons}). It was read as a {trace_format} log. If it is another kind, "
+    count = stats.skipped_lines
+    return (f"no usable requests in {str(path)!r}: "
+            f"{'the one record was' if count == 1 else f'all {count:,} records were'} skipped "
+            f"({reasons}). It was read as {a_or_an(trace_format)} log. If it is another kind, "
             f"choose that format: {others} (`--format-in` on the command line).")
+
+
+def a_or_an(name: str) -> str:
+    """"an agentx", "a mooncake": the name with the article it takes in a sentence."""
+    return f"{'an' if name[:1].lower() in 'aeiou' else 'a'} {name}"
 
 
 def traffic_summary(trace: list[NormalizedRequest]) -> dict[str, Any]:
     """What was read, in the terms a user can check against the log: sessions, span and tokens.
 
-    A unit error in the timestamps, one stray time, or a field that is not a session id each show
-    here before they show in the answer.
+    A unit error in the timestamps, one stray time, a field that is not a session id, or a log
+    that holds its requests twice each show here before they show in the answer.
     """
-    named = {r.session_id for r in trace if r.session_id is not None}
+    sizes: dict[str, int] = {}
+    seen: set[tuple] = set()
+    repeated = 0
+    for r in trace:
+        if r.session_id is not None:
+            sizes[r.session_id] = sizes.get(r.session_id, 0) + 1
+        same = (r.arrival_ts, r.session_id, r.block_hashes, r.prompt_tokens, r.output_tokens)
+        repeated += same in seen
+        seen.add(same)
     times = [r.arrival_ts for r in trace]
     return {
-        "sessions": len(named),
+        "sessions": len(sizes),
         "requests_without_session_id": sum(r.session_id is None for r in trace),
+        "largest_session": max(sizes.values(), default=0),
+        "same_as_an_earlier_request": repeated,
         "duration_s": round(max(times) - min(times), 3),
         "prompt_tokens": sum(r.prompt_tokens for r in trace),
         "output_tokens": sum(r.output_tokens for r in trace),
@@ -445,9 +512,11 @@ def check_fits(trace: list[NormalizedRequest], profile: CostProfile, trace_forma
     too_long = [n for n in needs if -(-n // size) > usable]
     if not too_long:
         return
+    # A count that went wrong in the file can have hundreds of digits.
+    longest = f"{max(too_long):,}" if max(too_long) < 10**15 else "more than 10^15"
     message = (f"{len(too_long):,} of {len(trace):,} requests "
                f"{'needs' if len(too_long) == 1 else 'need'} more KV cache than one replica of "
-               f"this profile holds. The longest needs {max(too_long):,} tokens (prompt and "
+               f"this profile holds. The longest needs {longest} tokens (prompt and "
                f"answer), and a replica holds {usable * size:,}. vLLM would not start with a "
                "context this long on this GPU. Use a profile measured with more KV cache")
     if takes_token_scale(trace_format):
@@ -492,11 +561,12 @@ def replay(
             and from_file.tpot_p95_slo_ms not in (None, cost.tpot_p95_slo_ms)):
         replaced_tpot = from_file.tpot_p95_slo_ms
     profile = load_profile(options.profile)
-    if options.block_size != profile.block_size:
+    if options.block_size is not None and options.block_size != profile.block_size:
         raise ConfigError(f"block size {options.block_size} does not match the profile's block "
-                          f"size {profile.block_size} ({profile.name})")
+                          f"size {profile.block_size} ({profile.name}). Leave --block-size out "
+                          "to use the profile's")
     check_fleet(max(replica_counts), profile)
-    trace, info = read_trace(trace_path, options.trace_format, options.block_size,
+    trace, info = read_trace(trace_path, options.trace_format, profile.block_size,
                              token_scale=options.token_scale)
     check_fits(trace, profile, options.trace_format, info)
     policy_kwargs = policy_options(names, cost)
@@ -512,7 +582,9 @@ def replay(
         on_run=_stage(progress, "sweep", len(names) * len(replica_counts) * len(seeds)),
         policy_kwargs=policy_kwargs,
     )
-    rec = recommend(points, **({"slo": cost.slo_label} if cost is not None else {}))
+    rec = recommend(points, **({"slo": cost.slo_label,
+                                "gpus_per_instance": cost.gpus_per_instance}
+                               if cost is not None else {}))
 
     spread, spread_note = None, None
     if cost is not None and profile.calibrated and options.spread:
@@ -540,12 +612,19 @@ def replay(
                           trace_info=info, on_run=_stage(progress, "edge", len(seeds)),
                           policy_kwargs=policy_kwargs)
 
-    recommendation = rec.as_dict()
+    recommendation, provenance = rec.as_dict(), profile.provenance()
     if not profile.calibrated and measured_on_an_engine(profile):
-        recommendation["WARNING"] = NOT_CALIBRATED_WARNING
+        # One warning in both places: a measured profile that failed its check is not a guess.
+        recommendation["WARNING"] = provenance["WARNING"] = NOT_CALIBRATED_WARNING
+    if not (rec.chosen is not None and rec.chosen.meets_slo
+            and rec.baseline is not None and rec.baseline.meets_slo):
+        # A cost difference means something only between two configurations that both meet the
+        # SLO. Against a baseline that missed it, the number would compare two different things.
+        recommendation["inr_delta_pct_vs_baseline"] = None
+        recommendation["replica_delta_vs_baseline"] = None
     return ReplayReport(
         trace=info,
-        profile=profile.provenance(),
+        profile=provenance,
         points=[p.as_dict() for p in points],
         recommendation=recommendation,
         slo=describe_slo(cost, ttft_from_options=ttft_from_options,
@@ -556,6 +635,8 @@ def replay(
         edge=edge,
         prompt_range=prompt_range(trace, options.profile),
         targets=targets(cost),
+        cost=describe_cost(cost,
+                           price_from_options=options.gpu_price_per_hour_usd is not None),
     )
 
 

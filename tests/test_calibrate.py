@@ -534,3 +534,258 @@ def test_a_first_token_time_that_does_not_grow_with_the_prompt_is_refused(monkey
     with pytest.raises(CalibrationError, match="did not grow with the number of new prompt "
                                                "tokens.*a wider --prefill-lengths"):
         calibrate(_Canned(_answers(PREFIX + info_line)), **QUIET)
+
+
+# The check of release 0.2.1, first round: a reviewer with a stand-in engine that misbehaves.
+
+CAPACITY = 'vllm:cache_config_info{block_size="16",num_gpu_blocks="4000"} 1.0\n'
+
+
+class _Scripted(_Canned):
+    """A canned engine whose completions follow a rule, and whose counters follow what was sent.
+
+    `gap_s` is the time between two tokens, `buffered` passes every token on at one instant,
+    `foreign` adds prompt tokens that this command never sent to the engine's query counter,
+    with every completion.
+    """
+
+    def __init__(self, *, gap_s=0.004, buffered=False, foreign=0, details=True):
+        super().__init__(_answers(PREFIX + CAPACITY))
+        self.gap_s, self.buffered, self.foreign, self.details = gap_s, buffered, foreign, details
+        self.clock, self.queries, self.hits, self.seen = 0.0, 0, 0, set()
+
+    def request(self, method, path, body=None, timeout=30.0):
+        if path.split("?")[0] == "/metrics":
+            return 200, (f'vllm:prefix_cache_queries_total{{engine="0"}} '
+                         f'{float(self.queries)}\n'
+                         f'vllm:prefix_cache_hits_total{{engine="0"}} {float(self.hits)}\n'
+                         + CAPACITY)
+        return super().request(method, path, body, timeout)
+
+    def stream(self, model, ids, max_tokens):
+        self.prompt_tokens_sent += len(ids)
+        from kv_routing_sim.traces.hashing import chain_hashes
+
+        blocks = chain_hashes(ids, 16)
+        cached = 0
+        for block in blocks[:(len(ids) - 1) // 16]:
+            if block not in self.seen:
+                break
+            cached += 16
+        self.seen.update(blocks)
+        self.queries += len(ids) + self.foreign
+        self.hits += cached
+        start = self.clock
+        first = start + 0.002 + 2e-5 * (len(ids) - cached)
+        chunks = [first if self.buffered else first + k * self.gap_s for k in range(max_tokens)]
+        self.clock = chunks[-1] + 1.0
+        usage = {"prompt_tokens": len(ids), "completion_tokens": max_tokens}
+        if self.details:
+            usage["prompt_tokens_details"] = {"cached_tokens": cached}
+        return {"t_send": start, "t_first": first, "t_last": chunks[-1], "t_chunks": chunks,
+                "usage": usage, "error": None}
+
+
+def test_a_scripted_engine_that_behaves_is_calibrated():
+    """The base case of the tests below: nothing wrong, so nothing is refused."""
+    profile, ok = calibrate(_Scripted(), **SMALL, **QUIET)
+    assert ok and profile["calibration_error"] == 0.0
+    assert profile["prefill_per_token_s"] == pytest.approx(2e-5, rel=0.3)
+    assert all(c["token_time_share"] > 0.5 for c in profile["_source"]["decode_cells"])
+
+
+def test_a_stream_passed_on_in_one_piece_is_refused():
+    """A proxy that buffers hands over all tokens at once. The decode step was fitted as a few
+    microseconds, and the profile was written as calibrated."""
+    with pytest.raises(CalibrationError, match="the tokens of each answer arrived together.*"
+                                               "a proxy that buffers"):
+        calibrate(_Scripted(buffered=True), **SMALL, **QUIET)
+
+
+def test_other_traffic_during_the_check_is_refused():
+    """The engine counted more prompt tokens than the command sent: someone else was there."""
+    with pytest.raises(CalibrationError) as caught:
+        calibrate(_Scripted(foreign=160), **SMALL, **QUIET)
+    assert "Something else is sending requests to it" in str(caught.value)
+
+
+def test_without_cached_tokens_for_each_request_the_total_must_be_exact():
+    """A block size of 8 on an engine with 16 moved the total hit rate by 2.6%, inside the
+    limit, and an engine that reports no cached tokens per request has nothing else to show."""
+    exact, ok = calibrate(_Scripted(details=False), **SMALL, **QUIET)
+    assert ok and exact["_source"]["check"]["total_exact"] is True
+
+    class _OffByABlock(_Scripted):
+        """Counts one block less than it reuses, in a third of its requests."""
+
+        def stream(self, model, ids, max_tokens):
+            before = self.hits
+            rec = super().stream(model, ids, max_tokens)
+            if self.hits - before >= 32 and len(ids) % 3 == 0:
+                self.hits -= 16
+            return rec
+
+    off, ok = calibrate(_OffByABlock(details=False), **SMALL, **QUIET)
+    check = off["_source"]["check"]
+    assert not ok and off["calibrated"] is False
+    assert 0 < check["relative_error"] < 0.05 and check["total_exact"] is False
+
+
+@pytest.mark.parametrize(("plan", "message"), [
+    ({"decode_batches": (4,)}, r"the plan leaves 2 \(batch sizes \[4\], contexts \[32, 1024\]\)"),
+    ({"decode_batches": (1, 2), "decode_contexts": (512,)}, "two batch sizes and two contexts"),
+    ({"prefill_lengths": (64,)}, "prompts of different lengths, and this plan has one"),
+    ({"prefill_lengths": (5000, 9000)}, "this plan has one"),  # both cut to the model's limit
+    ({"decode_tokens": 5000}, "leaves no room for a prompt"),
+    ({"check_sessions": 2, "check_turns": 70}, "the check's longest prompt has"),
+    ({"token_range": (1000, 1001)}, "must span at least 1,000 ids"),
+])
+def test_a_plan_that_cannot_give_a_fit_is_refused_before_any_timing(plan, message):
+    """Each of these ran every timing request first, and failed or wrote a zero afterwards."""
+
+    class _NoTiming(_Scripted):
+        def stream(self, model, ids, max_tokens):
+            raise AssertionError("a request was timed")
+
+    with pytest.raises(CalibrationError, match=message):
+        calibrate(_NoTiming(), **{**SMALL, **plan}, **QUIET)
+
+
+def test_a_failed_decode_request_stops_the_run_with_its_reason():
+    """Failures in the decode stage were passed over: each cell of a dead engine waited a full
+    timeout, and the run ended hours later with "fewer than three usable decode cells"."""
+
+    class _DiesInDecode(_Scripted):
+        def stream(self, model, ids, max_tokens):
+            rec = super().stream(model, ids, max_tokens)
+            if max_tokens > 1:
+                rec["error"] = "HTTP 500: out of memory"
+            return rec
+
+    with pytest.raises(CalibrationError, match=r"decode request \(1 at once, 32 prompt tokens\) "
+                                               "failed: HTTP 500: out of memory"):
+        calibrate(_DiesInDecode(), **SMALL, **QUIET)
+
+    class _TwoTokensAPiece(_Scripted):
+        def stream(self, model, ids, max_tokens):
+            rec = super().stream(model, ids, max_tokens)
+            if max_tokens > 1:
+                rec["t_chunks"] = rec["t_chunks"][::2]
+            return rec
+
+    with pytest.raises(CalibrationError, match="32 tokens came in 16 pieces of the stream"):
+        calibrate(_TwoTokensAPiece(), **SMALL, **QUIET)
+
+
+def test_the_same_seed_is_stopped_at_the_check_too():
+    """A small cache had dropped the timing prompts of the first run but still held the check's.
+    The second run then "missed the hit rate by 25%" and blamed the block size."""
+    engine = _Scripted()
+    calibrate(engine, seed=3, **SMALL, **QUIET)
+    kept = {h for h in engine.seen}
+    engine.seen = set()  # the timing prompts are gone from the cache
+    from kv_routing_sim.calib.calibrate import check_workload
+    from kv_routing_sim.traces.hashing import chain_hashes
+
+    for _, ids in check_workload(random.Random("check-3"), SMALL["check_sessions"],
+                                 SMALL["check_turns"], (1000, 30000)):
+        engine.seen.update(chain_hashes(ids, 16))  # the check's prompts are still there
+    assert engine.seen <= kept
+    with pytest.raises(CalibrationError, match="cached tokens for the first prompt of the check"):
+        calibrate(engine, seed=3, **SMALL, **QUIET)
+
+
+@pytest.mark.parametrize(("change", "message"), [
+    ({("GET", "/v1/models"): (200, "[1, 2]")}, "listed no model; pass --model"),
+    ({("GET", "/v1/models"): (200, '{"data": ["a", "b"]}')}, "listed no model; pass --model"),
+    ({("GET", "/v1/models"): (200, '{"data": [{"object": "model"}]}')}, "listed no model"),
+    ({("GET", "/v1/models"): (401, "")}, "wants an API key. Give it with --api-key"),
+    ({("GET", "/metrics"): (200, PREFIX + CAPACITY.replace("1.0", "one"))}, None),
+    ({("GET", "/metrics"): (200, PREFIX.replace("0.0", "many") + CAPACITY)},
+     "holds a value for vllm:prefix_cache_queries that is not a number"),
+    ({("GET", "/metrics"): (200, PREFIX + CAPACITY.replace(
+        'block_size="16"', 'block_size="16",enable_prefix_caching="False"'))},
+     "enable_prefix_caching=False"),
+])
+def test_an_answer_of_an_unexpected_shape_is_one_line_never_a_traceback(change, message):
+    engine = _Canned({**_answers(PREFIX + CAPACITY), **change})
+    if message is None:
+        assert probe(engine).kv_cache_blocks == 4000
+        return
+    with pytest.raises(CalibrationError, match=message):
+        probe(engine)
+
+
+def test_odd_answers_that_carry_no_value_are_read_as_no_value():
+    answers = {**_answers(PREFIX + CAPACITY),
+               ("GET", "/version"): (200, '"0.30.0"'),
+               ("GET", "/server_info"): (200, '[{"cache_config": 5}]')}
+    info = probe(_Canned(answers))
+    assert info.version == "unknown" and info.max_num_seqs == 256
+    answers[("GET", "/server_info")] = (200, '{"cache_config": "x", "scheduler_config": [1]}')
+    assert probe(_Canned(answers)).block_size == 16
+
+
+def test_an_option_that_contradicts_the_engine_is_refused():
+    """`--block-size 8` replaced the 16 that the engine itself reports, and the profile was
+    written for an engine that does not exist."""
+    engine = _Canned(_answers(PREFIX + CAPACITY))
+    with pytest.raises(CalibrationError, match="reports blocks of 16, and --block-size says 8"):
+        probe(engine, block_size=8)
+    with pytest.raises(CalibrationError, match="a KV cache of 4,000, and --kv-blocks says"):
+        probe(engine, kv_blocks=100_000)
+    assert probe(engine, block_size=16, kv_blocks=4000).kv_cache_blocks == 4000
+    # An engine that does not report a value takes it from the option, as before.
+    silent = _Canned(_answers(PREFIX))
+    assert probe(silent, kv_blocks=777, block_size=32).block_size == 32
+    # `kvsim profiles --engine` does not use the capacity, and must not ask for it.
+    assert probe(silent, need_capacity=False).kv_cache_blocks == 0
+    with pytest.raises(CalibrationError, match="could not read the engine's KV capacity"):
+        probe(silent)
+
+
+def test_lines_of_a_stream_that_are_not_tokens_do_not_break_it():
+    """A keep-alive, a usage that is a number, and an error sent inside the stream."""
+    from http.server import BaseHTTPRequestHandler
+
+    seen = {}
+
+    class Odd(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            seen["key"] = self.headers.get("Authorization")
+            body = (b'data: "ping"\n\ndata: {"usage": 5}\n\n'
+                    b'data: {"choices": [{"text": "a"}]}\n\n'
+                    b'data: {"error": {"message": "out of memory"}}\n\n')
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Odd)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        engine = Engine(f"http://127.0.0.1:{server.server_address[1]}", api_key="secret")
+        rec = engine.stream("m", [1, 2, 3], 4)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert rec["usage"] is None and len(rec["t_chunks"]) == 1
+    assert "out of memory" in rec["error"]
+    assert seen["key"] == "Bearer secret" and engine.prompt_tokens_sent == 3
+
+
+def test_the_command_refuses_a_plan_with_one_value_before_it_asks_the_engine(tmp_path):
+    from kv_routing_sim.cli import main
+
+    out = str(tmp_path / "p.json")
+    for flag in ("--decode-batches", "--decode-contexts", "--prefill-lengths"):
+        with pytest.raises(SystemExit, match=f"{flag} needs at least two different values"):
+            main(["calibrate", "--engine", "http://127.0.0.1:1", "--out", out, flag, "64"])
+    with pytest.raises(SystemExit, match="--token-range must span at least 1,000 token ids"):
+        main(["calibrate", "--engine", "http://127.0.0.1:1", "--out", out,
+              "--token-range", "1000,1001"])

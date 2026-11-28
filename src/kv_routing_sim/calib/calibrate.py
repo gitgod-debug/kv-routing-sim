@@ -62,7 +62,11 @@ def metric(text: str, family: str, **labels: str) -> float | None:
     lab = "".join(f'(?=[^}}]*{k}="{v}")' for k, v in labels.items())
     pat = re.compile(r"^" + re.escape(family) + r"(?:_total)?\{" + lab + r"[^}]*\}\s+(\S+)",
                      re.MULTILINE)
-    vals = [float(x) for x in pat.findall(text)]
+    try:
+        vals = [float(x) for x in pat.findall(text)]
+    except ValueError:
+        raise CalibrationError(f"/metrics holds a value for {family} that is not a number. Is "
+                               "this a vLLM server?") from None
     return sum(vals) if vals else None
 
 
@@ -80,20 +84,30 @@ def _counters(text: str) -> dict[str, float | None]:
 class Engine:
     """A running vLLM server, reached over HTTP. Every call has a timeout and none retries."""
 
-    def __init__(self, base: str, *, timeout_s: float = 600.0, poll_s: float = 0.5) -> None:
+    def __init__(self, base: str, *, timeout_s: float = 600.0, poll_s: float = 0.5,
+                 api_key: str | None = None) -> None:
         # The server's address, without the /v1 that an OpenAI client's base URL ends in:
         # /health and /metrics are served at the root.
         self.base = base.rstrip("/").removesuffix("/v1")
         self.timeout_s = timeout_s
         self.poll_s = poll_s  # between /metrics scrapes while waiting for the engine to settle
+        self.api_key = api_key
+        # Prompt tokens of every completion sent. The engine counts the same in its query counter,
+        # so a counter that moved by more says that something else was sending requests.
+        self.prompt_tokens_sent = 0
+
+    def _headers(self, with_body: bool) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"} if with_body else {}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
 
     def request(self, method: str, path: str, body: Any = None,
                 timeout: float = 30.0) -> tuple[int, str]:
         data = None if body is None else json.dumps(body).encode()
-        headers = {"Content-Type": "application/json"} if data is not None else {}
         try:
             req = urllib.request.Request(self.base + path, data=data, method=method,
-                                         headers=headers)
+                                         headers=self._headers(data is not None))
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return resp.status, resp.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as exc:
@@ -109,11 +123,16 @@ class Engine:
         return body
 
     def stream(self, model: str, ids: list[int], max_tokens: int) -> dict[str, Any]:
-        """Run one streamed completion and record its send time, chunk arrival times and usage."""
+        """Run one streamed completion and record its send time, chunk arrival times and usage.
+
+        Nothing is raised: what went wrong is in the record's "error". A line of the stream that
+        is not an object, such as a keep-alive, is passed over.
+        """
         body = {"model": model, "prompt": ids, "max_tokens": max_tokens, "temperature": 0.0,
                 "ignore_eos": True, "stream": True, "stream_options": {"include_usage": True}}
         req = urllib.request.Request(self.base + "/v1/completions", data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json"})
+                                     headers=self._headers(True))
+        self.prompt_tokens_sent += len(ids)
         rec: dict[str, Any] = {"t_send": time.perf_counter(), "t_first": None, "t_last": None,
                                "t_chunks": [], "usage": None, "error": None}
         try:
@@ -127,12 +146,17 @@ class Engine:
                         break
                     now = time.perf_counter()
                     obj = json.loads(data)
+                    if not isinstance(obj, dict):
+                        continue
+                    if obj.get("error"):  # vLLM reports a failure inside the stream this way
+                        rec["error"] = f"the engine answered with an error: {obj['error']!s:.200}"
+                        break
                     if obj.get("choices"):
                         if rec["t_first"] is None:
                             rec["t_first"] = now
                         rec["t_last"] = now
                         rec["t_chunks"].append(now)
-                    if obj.get("usage"):
+                    if isinstance(obj.get("usage"), dict):
                         rec["usage"] = obj["usage"]
         except urllib.error.HTTPError as exc:
             rec["error"] = f"HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')[:200]}"
@@ -156,7 +180,9 @@ def settled_metrics(engine: Engine, *, max_wait_s: float = 180.0) -> str:
         if busy == 0 and now == prev:
             return text
         if time.monotonic() - t0 > max_wait_s:
-            raise CalibrationError(f"the engine never settled within {max_wait_s:.0f} s")
+            raise CalibrationError(
+                f"the engine never settled within {max_wait_s:.0f} s: requests kept running or "
+                "waiting. Something else is sending requests to it. Calibrate an idle engine.")
         prev = now
         time.sleep(engine.poll_s)
 
@@ -180,15 +206,26 @@ class EngineInfo:
     assumed: list[str] = field(default_factory=list)
 
 
+def _json_object(body: str) -> dict[str, Any]:
+    """The answer as a JSON object, or {} when it is anything else."""
+    try:
+        value = json.loads(body)
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _section(config: dict[str, Any], name: str) -> dict[str, Any]:
+    value = config.get(name)
+    return value if isinstance(value, dict) else {}
+
+
 def _server_info(engine: Engine) -> dict[str, Any]:
     """GET /server_info (vLLM serves it with VLLM_SERVER_DEV_MODE=1). {} when it is not served."""
     for path in ("/server_info?config_format=json", "/server_info"):
         code, body = engine.request("GET", path, timeout=60)
         if code == 200:
-            try:
-                info = json.loads(body)
-            except ValueError:
-                return {}
+            info = _json_object(body)
             cfg = info.get("vllm_config", info)
             return cfg if isinstance(cfg, dict) else {}
     return {}
@@ -201,12 +238,28 @@ def _as_int(value: Any) -> int | None:
         return None
 
 
-def probe(engine: Engine, *, model: str | None = None, kv_blocks: int | None = None,
-          block_size: int | None = None, max_num_seqs: int | None = None) -> EngineInfo:
-    """Read what the fit needs to know about the engine; values passed in take precedence.
+def _agree(given: int | None, reported: int | None, option: str, what: str) -> None:
+    """Refuse an option that contradicts what the engine itself reports.
 
-    The KV capacity comes from `kv_blocks`, else `vllm:cache_config_info` in /metrics, else
-    `GET /server_info`, and is never estimated from memory arithmetic.
+    The options exist for an engine that does not report a value. One that replaced the engine's
+    own value would write a profile for another engine, and the check does not always notice: a
+    wrong block size moves the total hit rate by less than the limit.
+    """
+    if given is not None and reported is not None and given != reported:
+        raise CalibrationError(f"the engine reports {what} of {reported:,}, and {option} says "
+                               f"{given:,}. Leave {option} out: it is for an engine that does "
+                               "not report the value.")
+
+
+def probe(engine: Engine, *, model: str | None = None, kv_blocks: int | None = None,
+          block_size: int | None = None, max_num_seqs: int | None = None,
+          need_capacity: bool = True) -> EngineInfo:
+    """Read what the fit needs to know about the engine.
+
+    A value passed in is used where the engine reports none, and refused where it contradicts
+    the engine. The KV capacity comes from `vllm:cache_config_info` in /metrics, else
+    `GET /server_info`, else `kv_blocks`, and is never estimated from memory arithmetic. With
+    `need_capacity` false a missing capacity is recorded as 0, for a caller that does not use it.
     """
     code, _ = engine.request("GET", "/health")
     if code != 200:
@@ -216,63 +269,66 @@ def probe(engine: Engine, *, model: str | None = None, kv_blocks: int | None = N
         raise CalibrationError(
             "no vllm:prefix_cache_queries in /metrics, so prefix caching is off or this is not a "
             "vLLM V1 engine. Start it with --enable-prefix-caching.")
+    info_line = next((ln for ln in text.splitlines()
+                      if ln.startswith("vllm:cache_config_info{")), "")
+    labels = dict(re.findall(r'(\w+)="([^"]*)"', info_line))
+    if labels.get("enable_prefix_caching", "").lower() == "false":
+        raise CalibrationError("the engine reports enable_prefix_caching=False in /metrics. "
+                               "Start it with --enable-prefix-caching.")
     notes: list[str] = []
 
-    models: list[dict[str, Any]] = []
     code, body = engine.request("GET", "/v1/models")
-    if code == 200:
-        try:
-            models = json.loads(body).get("data") or []
-        except ValueError:
-            models = []
+    if code in (401, 403):
+        raise CalibrationError(f"GET /v1/models returned HTTP {code}: the engine wants an API "
+                               "key. Give it with --api-key.")
+    listed_models = _json_object(body).get("data") if code == 200 else None
+    models = [m for m in listed_models if isinstance(m, dict) and m.get("id")] \
+        if isinstance(listed_models, list) else []
     if model is None:
         if not models:
-            raise CalibrationError("GET /v1/models listed no model; pass --model")
+            raise CalibrationError(f"GET /v1/models (HTTP {code}) listed no model; pass --model")
         model = str(models[0]["id"])
     listed = next((m for m in models if m.get("id") == model), {})
 
     code, body = engine.request("GET", "/version")
-    version = "unknown"
-    if code == 200:
-        try:
-            version = str(json.loads(body).get("version", "unknown"))
-        except ValueError:
-            pass
+    version = str(_json_object(body).get("version", "unknown")) if code == 200 else "unknown"
     if version == "unknown":
         notes.append("GET /version gave no version; the profile records 'unknown'")
 
     server = _server_info(engine)
-    cache_cfg = server.get("cache_config") or {}
-    sched_cfg = server.get("scheduler_config") or {}
-    model_cfg = server.get("model_config") or {}
-
-    info_line = next((ln for ln in text.splitlines()
-                      if ln.startswith("vllm:cache_config_info{")), "")
-    labels = dict(re.findall(r'(\w+)="([^"]*)"', info_line))
+    cache_cfg = _section(server, "cache_config")
+    sched_cfg = _section(server, "scheduler_config")
+    model_cfg = _section(server, "model_config")
 
     candidates = (
-        (kv_blocks, "--kv-blocks"),
         (_as_int(labels.get("num_gpu_blocks")), "vllm:cache_config_info in /metrics"),
         (_as_int(cache_cfg.get("num_gpu_blocks")), "GET /server_info"),
         (_as_int(cache_cfg.get("num_gpu_blocks_override")), "GET /server_info (the override)"),
     )
-    kv_blocks, source = next(((v, src) for v, src in candidates if v), (None, ""))
-    if kv_blocks is None:
+    reported, source = next(((v, src) for v, src in candidates if v), (None, ""))
+    _agree(kv_blocks, reported, "--kv-blocks", "a KV cache")
+    if reported is None and kv_blocks is not None:
+        reported, source = kv_blocks, "--kv-blocks"
+    if reported is None and need_capacity:
         raise CalibrationError(
             "could not read the engine's KV capacity from /metrics or /server_info. Pass "
             "--kv-blocks N: the engine's log says 'GPU KV cache size: T tokens', and N = T / block "
             "size. Never estimate it from memory arithmetic.")
-    notes.append(f"KV capacity: {kv_blocks:,} blocks, from {source}")
+    kv_blocks = reported or 0
+    if reported is not None:
+        notes.append(f"KV capacity: {kv_blocks:,} blocks, from {source}")
 
     assumed: list[str] = []
-    if block_size is None:
-        block_size = _as_int(labels.get("block_size")) or _as_int(cache_cfg.get("block_size"))
+    reported_size = _as_int(labels.get("block_size")) or _as_int(cache_cfg.get("block_size"))
+    _agree(block_size, reported_size, "--block-size", "blocks")
+    block_size = block_size if reported_size is None else reported_size
     if block_size is None:
         block_size = 16
         assumed.append("block_size")
         notes.append("block size not reported by the engine; assumed 16 (vLLM's default on CUDA)")
-    if max_num_seqs is None:
-        max_num_seqs = _as_int(sched_cfg.get("max_num_seqs"))
+    reported_seqs = _as_int(sched_cfg.get("max_num_seqs"))
+    _agree(max_num_seqs, reported_seqs, "--max-num-seqs", "a batch limit")
+    max_num_seqs = max_num_seqs if reported_seqs is None else reported_seqs
     if max_num_seqs is None:
         max_num_seqs = 256
         assumed.append("max_num_seqs")
@@ -393,6 +449,23 @@ _NOT_COLD = (
 )
 
 
+def decode_cells(info: EngineInfo, batches: tuple[int, ...], contexts: tuple[int, ...],
+                 output_tokens: int) -> list[tuple[int, int]]:
+    """The (context, batch) cells that `measure_decode` will run on this engine, in its order.
+
+    A context is cut to what the model takes, a batch to the engine's limit, and a cell that
+    would fill more than four fifths of the cache is left out: it would preempt, and a preempted
+    cell times recomputation.
+    """
+    budget = int(0.8 * info.kv_cache_blocks)
+    cells = []
+    for L in sorted({min(x, info.max_model_len - output_tokens - 1) for x in contexts if x > 0}):
+        per = -(-(L + output_tokens) // info.block_size)
+        cells += [(L, b) for b in sorted({x for x in batches if 1 <= x <= info.max_num_seqs})
+                  if L > 0 and b * per <= budget]
+    return cells
+
+
 def measure_decode(engine: Engine, info: EngineInfo, rng: random.Random, *,
                    batches: tuple[int, ...], contexts: tuple[int, ...], output_tokens: int,
                    token_range: tuple[int, int], skip: int = DECODE_SKIP_TOKENS,
@@ -403,33 +476,42 @@ def measure_decode(engine: Engine, info: EngineInfo, rng: random.Random, *,
     `skip` on, and a cell's step the median over its requests; a cell that preempted is marked
     invalid. The whole set is measured `reps` times, one full pass after another, so a slow drift of
     the engine shows as a difference between repeats rather than hiding inside one cell.
+
+    A request that fails stops the run with its reason, as in the prefill stage. Going on would
+    wait a full timeout in every later cell of an engine that has stopped answering, and a
+    repeat that lost cells would be fitted as if it were whole.
     """
     rows = []
-    budget = int(0.8 * info.kv_cache_blocks)  # headroom: a preempted cell times recomputation
     for rep in range(reps):
-        for L in sorted({min(x, info.max_model_len - output_tokens - 1)
-                         for x in contexts if x > 0}):
-            per = -(-(L + output_tokens) // info.block_size)
-            for b in sorted({x for x in batches if 1 <= x <= info.max_num_seqs}):
-                if b * per > budget:
-                    continue
-                before = settled_metrics(engine)
-                prompts = [_prompt(rng, L, token_range) for _ in range(b)]
-                with ThreadPoolExecutor(max_workers=b) as pool:
-                    recs = list(pool.map(
-                        lambda ids: engine.stream(info.model, ids, output_tokens), prompts))
-                preemptions = _delta(before, settled_metrics(engine), "preemptions")
-                steps = sorted((r["t_chunks"][-1] - r["t_chunks"][skip])
-                               / (len(r["t_chunks"]) - 1 - skip)
-                               for r in recs if _check(r, L, output_tokens) is None
-                               and len(r["t_chunks"]) == output_tokens)
-                rows.append({
-                    "rep": rep, "batch": b, "context": L,
-                    "step_s": statistics.median(steps) if steps else None,
-                    "requests_ok": len(steps), "preemptions": preemptions,
-                    # A cell that preempted timed recomputation, not decode steps.
-                    "valid": len(steps) == b and preemptions == 0,
-                })
+        for L, b in decode_cells(info, batches, contexts, output_tokens):
+            before = settled_metrics(engine)
+            prompts = [_prompt(rng, L, token_range) for _ in range(b)]
+            with ThreadPoolExecutor(max_workers=b) as pool:
+                recs = list(pool.map(
+                    lambda ids: engine.stream(info.model, ids, output_tokens), prompts))
+            for r in recs:
+                why = _check(r, L, output_tokens)
+                if why is None and len(r["t_chunks"]) != output_tokens:
+                    why = (f"{output_tokens} tokens came in {len(r['t_chunks'])} pieces of the "
+                           "stream, so the time between two tokens cannot be read from it")
+                if why:
+                    raise CalibrationError(f"decode request ({b} at once, {L} prompt tokens) "
+                                           f"failed: {why}")
+            preemptions = _delta(before, settled_metrics(engine), "preemptions")
+            steps = sorted((r["t_chunks"][-1] - r["t_chunks"][skip])
+                           / (len(r["t_chunks"]) - 1 - skip) for r in recs)
+            # How much of a request's time lies between its first and its last token. A stream
+            # that something holds back and passes on in one piece has almost none there.
+            shares = sorted((r["t_chunks"][-1] - r["t_chunks"][0])
+                            / max(r["t_chunks"][-1] - r["t_send"], 1e-12) for r in recs)
+            rows.append({
+                "rep": rep, "batch": b, "context": L,
+                "step_s": statistics.median(steps),
+                "requests_ok": len(steps), "preemptions": preemptions,
+                "token_time_share": round(statistics.median(shares), 6),
+                # A cell that preempted timed recomputation, not decode steps.
+                "valid": preemptions == 0,
+            })
     return rows
 
 
@@ -529,6 +611,11 @@ def check_fits_cache(work: list[tuple[str, list[int]]], info: EngineInfo) -> Non
         raise CalibrationError(
             f"the check needs ~{blocks:,} blocks, more than half this engine's cache "
             f"({info.kv_cache_blocks:,}); pass fewer --check-sessions")
+    longest = max(len(ids) for _, ids in work)
+    if longest + 1 > info.max_model_len:
+        raise CalibrationError(
+            f"the check's longest prompt has {longest:,} tokens, and the model takes "
+            f"{info.max_model_len:,} with the answer; pass fewer --check-turns")
 
 
 def check_cache_model(engine: Engine, info: EngineInfo, profile: CostProfile,
@@ -558,6 +645,16 @@ def check_cache_model(engine: Engine, info: EngineInfo, profile: CostProfile,
             raise CalibrationError(f"check request {i} failed: {why}")
         details = (rec["usage"] or {}).get("prompt_tokens_details") or {}
         measured_cached[f"c{i}"] = details.get("cached_tokens")
+        if i == 0:
+            # The first prompt is random and new. An engine that finds part of it in its cache
+            # still holds the prompts of an earlier run with the same seed, and every count of
+            # this check would be off for that reason and no other.
+            found = details.get("cached_tokens")
+            if found is None:
+                found = _delta(before, settled_metrics(engine), "hits")
+            if found:
+                raise CalibrationError(_NOT_COLD.format(tokens=f"{found:,.0f}",
+                                                        what="the first prompt of the check"))
     after = settled_metrics(engine)
     queries, hits = _delta(before, after, "queries"), _delta(before, after, "hits")
     if queries <= 0:
@@ -572,6 +669,7 @@ def check_cache_model(engine: Engine, info: EngineInfo, profile: CostProfile,
         "requests": len(work),
         "sessions": sessions,
         "turns": turns,
+        "prompt_tokens_sent": sum(len(ids) for _, ids in work),
         "prefix_cache_reset": bool(reset),
         "measured": {"queries": queries, "hits": hits, "hit_rate": measured},
         "predicted": {"queries": sim.cache_queries, "hits": sim.cache_hits,
@@ -601,6 +699,46 @@ def _local_gpu(base: str) -> str:
 
 def _slug(s: str) -> str:
     return re.sub(r"[^a-z0-9.]+", "-", s.lower()).strip("-") or "unknown"
+
+
+STREAMED_SHARE = 0.01
+"""A streamed answer spends more of its time than this between its first and its last token."""
+
+MIN_TOKEN_IDS = 1000
+"""Random prompts must differ. A range of fewer ids makes prompts that share their blocks."""
+
+
+def check_plan(info: EngineInfo, *, prefill_lengths: tuple[int, ...],
+               decode_batches: tuple[int, ...], decode_contexts: tuple[int, ...],
+               decode_tokens: int) -> None:
+    """Refuse a plan that cannot give a fit on this engine, before any request is timed.
+
+    The prefill cost is fitted from prompts of different lengths. The decode cost has three
+    parts, so it needs cells that differ in batch size and in context length. What the options
+    ask for is cut to the model's context, the engine's batch limit and the cache, so the test
+    is on what is left. Without it the run would end after minutes of timing, or would write a
+    coefficient of exactly 0 for a part that was never varied.
+    """
+    cap = info.max_model_len - 8
+    lengths = sorted({min(n, cap) for n in prefill_lengths if n > 0})
+    if len(lengths) < 2:
+        raise CalibrationError(
+            f"the prefill cost is fitted from prompts of different lengths, and this plan has "
+            f"one ({lengths}), once the model's {info.max_model_len:,} tokens are the limit. "
+            "Give at least two --prefill-lengths.")
+    if decode_tokens + 16 > info.max_model_len:
+        raise CalibrationError(
+            f"--decode-tokens {decode_tokens:,} leaves no room for a prompt in the model's "
+            f"{info.max_model_len:,} tokens.")
+    cells = decode_cells(info, decode_batches, decode_contexts, decode_tokens)
+    batches, contexts = sorted({b for _, b in cells}), sorted({L for L, _ in cells})
+    if len(cells) < 3 or len(batches) < 2 or len(contexts) < 2:
+        raise CalibrationError(
+            "the decode cost is fitted from cells that differ in batch size and in context "
+            f"length: at least three cells, with two batch sizes and two contexts. On this "
+            f"engine the plan leaves {len(cells)} (batch sizes {batches}, contexts {contexts}), "
+            f"within its batch limit of {info.max_num_seqs:,} and four fifths of its "
+            f"{info.kv_cache_blocks:,} blocks. Give more --decode-batches or --decode-contexts.")
 
 
 def calibrate(engine: Engine, *, model: str | None = None, gpu: str | None = None,
@@ -633,19 +771,30 @@ def calibrate(engine: Engine, *, model: str | None = None, gpu: str | None = Non
         raise CalibrationError(
             f"decode_tokens must be at least {MIN_DECODE_TOKENS}: the first {DECODE_SKIP_TOKENS} "
             "tokens are left out of the timing, and it measures between tokens")
+    if token_range[1] - token_range[0] < MIN_TOKEN_IDS:
+        raise CalibrationError(
+            f"the token range must span at least {MIN_TOKEN_IDS:,} ids, so that two random "
+            f"prompts do not share their blocks; got {token_range[0]:,} to {token_range[1]:,}")
     drawn = seed is None
     if seed is None:
         seed = random.SystemRandom().randrange(2**32)
     rng = random.Random(seed)
     info = probe(engine, model=model, kv_blocks=kv_blocks, block_size=block_size,
                  max_num_seqs=max_num_seqs)
-    # Before any timing: the measurements take minutes, and this needs none of them.
+    # Before any timing: the measurements take minutes, and these need none of them.
     check_fits_cache(check_workload(random.Random(f"check-{seed}"), check_sessions, check_turns,
                                     token_range), info)
-    gpu = gpu or _local_gpu(engine.base) or "unknown"
+    check_plan(info, prefill_lengths=prefill_lengths, decode_batches=decode_batches,
+               decode_contexts=decode_contexts, decode_tokens=decode_tokens)
+    own_gpu = "" if gpu else _local_gpu(engine.base)
+    gpu = gpu or own_gpu or "unknown"
     log(f"engine   {info.base} · vLLM {info.version} · {info.model} · GPU {gpu}")
     for note in info.notes:
         log(f"         {note}")
+    if own_gpu:
+        # A tunnel or a forwarded port makes a remote engine look local.
+        log("         the GPU's name is this machine's, from nvidia-smi; pass --gpu if the engine "
+            "runs on another machine")
     log(f"seed     {seed}" + (" (drawn for this run)" if drawn else ""))
 
     prefill_notes: list[str] = []
@@ -654,6 +803,14 @@ def calibrate(engine: Engine, *, model: str | None = None, gpu: str | None = Non
                               notes=prefill_notes, cold_check=True)
     decode = measure_decode(engine, info, rng, batches=decode_batches, contexts=decode_contexts,
                             output_tokens=decode_tokens, token_range=token_range, reps=reps)
+    shares = [r["token_time_share"] for r in decode if r.get("token_time_share") is not None]
+    if shares and statistics.median(shares) < STREAMED_SHARE:
+        raise CalibrationError(
+            "the tokens of each answer arrived together: less than a hundredth of a request's "
+            "time lies between its first and its last token. Something between this machine "
+            "and the engine holds the stream back and passes it on in one piece, as a proxy "
+            "that buffers does. The time between tokens cannot be measured through it. Run the "
+            "command where it reaches the engine directly.")
     f = fit(prefill, decode, output_tokens=decode_tokens)
     if not f["prefill_per_token_s"] and not f["prefill_attn_s"]:
         raise CalibrationError(
@@ -710,14 +867,31 @@ def calibrate(engine: Engine, *, model: str | None = None, gpu: str | None = Non
                               sessions=check_sessions, turns=check_turns, token_range=token_range)
     err = check["relative_error"]
     n_cmp, n_eq = check["cached_tokens_compared"], check["cached_tokens_equal"]
-    # Both must hold. On a sequential workload that fits in the cache the model should be exact, so
-    # one request whose cached tokens differ means a rule differs on this engine, even when the
-    # aggregate error is small (a wrong block size moves it by only a few percent).
-    ok = err is not None and err <= max_error and n_eq == n_cmp
+    counted, sent = check["measured"]["queries"], check["prompt_tokens_sent"]
+    if counted > sent:
+        # The engine counts every prompt token it is asked for. More than this command sent in
+        # the check means other requests, and they were there during the timing too.
+        raise CalibrationError(
+            f"the engine counted {counted:,.0f} prompt tokens during the check, and this command "
+            f"sent {sent:,}. Something else is sending requests to it, so neither the check nor "
+            "the timings before it are of this engine alone. Calibrate an idle engine.")
+    # On a sequential workload that fits in the cache the model should be exact, so one request
+    # whose cached tokens differ means a rule differs on this engine, even when the total error
+    # is small (a wrong block size moves it by only a few percent). An engine that does not
+    # report cached tokens for each request gives only the total, and then the total must be
+    # exact: within `max_error` is not enough to tell a wrong block size.
+    exact_total = check["measured"]["hits"] == check["predicted"]["hits"]
+    every_request = n_cmp == check["requests"]
+    ok = (err is not None and err <= max_error and n_eq == n_cmp
+          and (every_request or exact_total))
+    check["total_exact"] = exact_total
     # With no hit on the engine there is no relative error to show.
     error = "not defined (no hit on the engine)" if err is None else f"{err:.2%}"
     log(f"check    hit rate: engine {check['measured']['hit_rate']:.4f}, model "
         f"{check['predicted']['hit_rate']:.4f}, error {error} over {check['requests']} requests")
+    if check["prefix_cache_reset"]:
+        log("         the engine's prefix cache was emptied before the check "
+            "(POST /reset_prefix_cache)")
     if n_cmp:
         log(f"         per-request cached tokens: {n_eq} of {n_cmp} equal")
     else:

@@ -67,17 +67,31 @@ class Note:
 
 
 def recommendation_notes(report: dict[str, Any]) -> list[Note]:
-    """Return the sentences that qualify the recommendation, in display order."""
+    """Return the sentences that qualify the recommendation, in display order.
+
+    What was read comes first: a reader should check it before the answer.
+    """
     rec = report.get("recommendation") or {}
     chosen = rec.get("recommended")
     if not chosen:
-        return _trace_notes(report)
-    notes = []
+        return _read_notes(report) + _trace_warnings(report)
+    notes = _read_notes(report)
+    gpus = (report.get("targets") or {}).get("gpus_per_instance") or 1
+    if gpus > 1:
+        count = chosen["n_replicas"]
+        whole = _n(-(-count // gpus), "instance")
+        notes.append(Note(f"Instances: {_n(count, 'replica')} "
+                          f"{'needs' if count == 1 else 'need'} {whole} of {gpus} GPUs each, "
+                          "and an instance is paid for whole."))
     if rec.get("tied_with"):
         tied = ", ".join(rec["tied_with"])
-        notes.append(Note(f"tied on replicas with: {tied} (the same fleet costs the same: the "
-                          "rupee gap between these only counts how many requests each kept "
-                          "within the SLO)"))
+        if gpus > 1:
+            notes.append(Note(f"tied on instances with: {tied} (they meet the SLO on the same "
+                              "number of instances, so the bill is the same)"))
+        else:
+            notes.append(Note(f"tied on replicas with: {tied} (the same fleet costs the same: "
+                              "the rupee gap between these only counts how many requests each "
+                              "kept within the SLO)"))
     # A cost difference only means something between two configurations that both meet the SLO.
     baseline = rec.get("baseline") or {}
     if (rec.get("inr_delta_pct_vs_baseline") is not None and chosen.get("meets_slo")
@@ -109,17 +123,31 @@ def recommendation_notes(report: dict[str, Any]) -> list[Note]:
     if limit is not None and points and all(p.get("p95_tpot_ms") is None for p in points):
         notes.append(Note(
             "Time per output token: no request here has more than one output token, so there is "
-            f"no time per token to hold against the {limit:,.0f} ms limit. The fleet is sized on "
-            "the first token alone.", warning=True))
-    scaling = (report.get("trace") or {}).get("scaling") or {}
-    if scaling.get("token_scale", 1) != 1:
-        block_size = (report.get("profile") or {}).get("block_size", 16)
-        notes.append(Note(_scale_line(scaling, block_size), warning=True))
-    return notes + _trace_notes(report)
+            f"no time per token to hold against the {limit:,.10g} ms limit. The fleet is sized "
+            "on the first token alone.", warning=True))
+    notes += _trace_warnings(report)
+    if rec.get("WARNING"):
+        # A profile that is a guess, or that failed its check: the last word, in every output.
+        notes.append(Note(rec["WARNING"], warning=True))
+    return notes
 
 
-def _trace_notes(report: dict[str, Any]) -> list[Note]:
-    """Say what was read, and what the reader skipped or assumed. The fleet is sized for that.
+def _read_notes(report: dict[str, Any]) -> list[Note]:
+    """What was read, and from which of the log's fields: the first thing to check."""
+    trace = report.get("trace") or {}
+    notes = []
+    if trace.get("traffic"):
+        notes.append(Note(_traffic_line(trace["traffic"], trace.get("requests") or 0)))
+    fields = trace.get("fields_read")
+    if fields:
+        parts = [f"{part} from {' or '.join(f'`{name}`' for name in names)}"
+                 for part, names in fields.items()]
+        notes.append(Note(f"Fields read: {', '.join(parts)}."))
+    return notes
+
+
+def _trace_warnings(report: dict[str, Any]) -> list[Note]:
+    """Say what the reader skipped or assumed. The fleet is sized for what was read.
 
     A log with many skipped records is replayed at a lower load than it had, an answer length
     taken from `max_tokens` is the longest the answer could be, and a log without session ids has
@@ -129,15 +157,25 @@ def _trace_notes(report: dict[str, Any]) -> list[Note]:
     trace = report.get("trace") or {}
     notes = []
     skipped, read = trace.get("skipped_lines") or 0, trace.get("requests") or 0
-    traffic = trace.get("traffic")
+    traffic = trace.get("traffic") or {}
+    scaling = trace.get("scaling") or {}
+    if scaling.get("token_scale", 1) != 1:
+        block_size = (report.get("profile") or {}).get("block_size", 16)
+        notes.append(Note(_scale_line(scaling, block_size), warning=True))
+    if "concurrency" in scaling:
+        notes.append(Note(
+            "Arrival times: an AgentX file holds each session on a clock of its own. The reader "
+            f"plays {scaling['concurrency']:g} sessions at a time and spreads their starts over "
+            f"{scaling.get('stagger_s', 0):g} s. The load simulated comes from that choice, "
+            "not from the file.", warning=True))
     if traffic:
-        notes.append(Note(_traffic_line(traffic, read)))
         notes += _session_notes(traffic, read)
     if skipped:
         reasons = ", ".join(f"{n:,} {reason}" for reason, n
                             in sorted((trace.get("skip_reasons") or {}).items()))
         notes.append(Note(
-            f"Skipped records: {skipped:,} of the log's records were not used ({reasons}). "
+            f"Skipped records: {skipped:,} of the log's records "
+            f"{'was' if skipped == 1 else 'were'} not used ({reasons}). "
             f"This answer is for the {_n(read, 'request')} that {'was' if read == 1 else 'were'} "
             "read, so the log's real load is higher than the load simulated.", warning=True))
     assumed = trace.get("assumed") or {}
@@ -152,8 +190,14 @@ def _trace_notes(report: dict[str, Any]) -> list[Note]:
         notes.append(Note(
             f"Session ids: {sessions:,} sessions had an id that an earlier session already had. "
             "Each was read as a separate session.", warning=True))
-    renamed = trace.get("renamed_duplicate_ids") or 0
-    if renamed:
+    same, renamed = traffic.get("same_as_an_earlier_request") or 0, \
+        trace.get("renamed_duplicate_ids") or 0
+    if same:
+        notes.append(Note(
+            f"Repeated requests: {_n(same, 'request')} {'is' if same == 1 else 'are'} the same "
+            "as an earlier one in time, session, prompt and answer length. If the log holds the "
+            "same requests twice, the load simulated is too high.", warning=True))
+    elif renamed:
         notes.append(Note(
             f"Request ids: {renamed:,} requests had an id that an earlier request already had, "
             "and were renamed. If the log holds the same requests twice, the load simulated is "
@@ -180,7 +224,8 @@ def _span(seconds: float) -> str:
                               (2 * 31_557_600, 86_400, "days")):
         if seconds < limit:
             return f"{seconds / unit:.0f} s" if unit == 1 else f"{seconds / unit:,.1f} {name}"
-    return f"{seconds / 31_557_600:,.1f} years"
+    years = seconds / 31_557_600
+    return f"{years:,.1f} years" if years < 1e6 else f"{years:.1e} years"
 
 
 def _rate(per_second: float) -> str:
@@ -189,8 +234,8 @@ def _rate(per_second: float) -> str:
         value = per_second * unit
         if value >= 0.1 or name == "day":
             digits = 0 if value >= 100 else 1 if value >= 1 else 2
-            return (f"{value:,.{digits}f} per {name}" if value >= 0.005
-                    else f"under 0.01 per {name}")
+            return (f"{value:,.{digits}f} requests per {name}" if value >= 0.005
+                    else f"under 0.01 requests per {name}")
     raise AssertionError("unreachable")
 
 
@@ -204,9 +249,21 @@ def _traffic_line(traffic: dict[str, Any], read: int) -> str:
             "tokens.")
 
 
+def _no_second_request(traffic: dict[str, Any]) -> bool:
+    """Whether no session of the log has a second request, so there is nothing to keep together."""
+    return traffic.get("largest_session", 2) <= 1
+
+
 def _session_notes(traffic: dict[str, Any], read: int) -> list[Note]:
-    """Warn when the log gives the session-aware policies nothing to work with."""
+    """Warn when the log gives the session-aware policies nothing to work with, or a guess."""
     without, named = traffic["requests_without_session_id"], traffic["sessions"]
+    if traffic.get("sessions_inferred"):
+        return [Note(
+            "Sessions: this trace format has no session ids. The reader works the sessions out "
+            "from which requests continue an earlier prompt, by a rule fitted to the public "
+            "Mooncake trace. On a small file, or on a file of another kind, they can be wrong, "
+            "and `session-sticky` then keeps together requests that do not belong together.",
+            warning=True)]
     if without == read:
         return [Note(
             "Sessions: no request in this log has a session id, so each request was read as a "
@@ -223,6 +280,12 @@ def _session_notes(traffic: dict[str, Any], read: int) -> list[Note]:
             "one conversation, and `session-sticky` sends all of it to one replica. If that "
             "field names a user or a key and not a conversation, this answer is not for your "
             "traffic.", warning=True)]
+    if _no_second_request(traffic) and read > 1:
+        return [Note(
+            f"Sessions: each of the {read:,} requests has a session id of its own, so no "
+            "conversation here has a second request. `session-sticky` then routes like "
+            "`least-loaded`. If that field is a request id and not a conversation, this answer "
+            "says nothing about keeping a conversation on one replica.", warning=True)]
     return []
 
 
@@ -231,14 +294,18 @@ def _prompt_text_line(text: dict[str, Any], read: int) -> str:
     line = (f"Prompt text: {text['requests']:,} of {read:,} requests gave their prompt as text, "
             "not as token ids. The text was cut into stand-in tokens of about four characters, "
             "so block boundaries differ from the engine's and the hit rates are approximate.")
-    counted, stand_in = text.get("log_prompt_tokens") or 0, text.get("stand_in_tokens") or 0
     scale = text.get("tokens_per_stand_in_token", 1)
-    if counted and stand_in:
+    typical = text.get("typical_count_per_stand_in_token", scale)
+    if text.get("requests_with_a_token_count"):
         if scale != 1:
-            line += (f" The log's own counts give {counted:,} prompt tokens where the text gave "
-                     f"{stand_in:,} stand-ins, so each stand-in was counted as {scale:.2f} "
-                     "tokens.")
-        if not 0.5 <= counted / stand_in <= 2:
+            line += (" The log's own token counts are typically "
+                     f"{typical:.2f} times the stand-ins, so each stand-in was counted as "
+                     f"{scale:.2f} tokens and the prompt lengths follow the log.")
+        far = text.get("requests_with_a_count_far_from_it") or 0
+        if far:
+            line += (f" {_n(far, 'request')} {'has' if far == 1 else 'have'} a count far from "
+                     "that ratio, and got the length that the text gives.")
+        if not 0.5 <= typical <= 2:
             line += (" A tokenizer does not explain a difference that large: check that the log "
                      "holds the whole prompt. Images are in the count and not in the text.")
     return line + " A log with token ids is exact."
@@ -251,9 +318,10 @@ def _recommendation_section(report: dict[str, Any]) -> list[str]:
         return []
     name = chosen["policy"]
     traffic = (report.get("trace") or {}).get("traffic") or {}
-    if name == "session-sticky" and traffic and not traffic.get("sessions"):
-        # Without session ids this policy has nothing to keep together.
-        name += " (here the same as least-loaded: the log has no session ids)"
+    if (name == "session-sticky" and traffic and _no_second_request(traffic)
+            and not traffic.get("sessions_inferred")):
+        # Without a second request in any session this policy has nothing to keep together.
+        name += " (here the same as least-loaded: no session in the log has a second request)"
     lines = [
         "## Recommendation",
         "",
@@ -262,8 +330,6 @@ def _recommendation_section(report: dict[str, Any]) -> list[str]:
     ]
     for note in recommendation_notes(report):
         lines += [note.text, ""]
-    if rec.get("WARNING"):
-        lines += [f"> Warning: {rec['WARNING']}", ""]
     return lines
 
 
@@ -289,6 +355,8 @@ def _configurations_section(report: dict[str, Any]) -> list[str]:
     lines.append("")
     if report.get("slo"):
         lines += [report["slo"], ""]
+    if report.get("cost"):
+        lines += [report["cost"], ""]
     return lines
 
 

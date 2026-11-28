@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .eval.sweep import crossover_sweep
+from .eval.sweep import OVER_CAPACITY_MS, crossover_sweep
 from .report import json_report, render_markdown, to_json
 from .service import (
     DEFAULT_TPOT_SLO_MS,
@@ -34,6 +34,7 @@ from .service import (
     ReplayOptions,
     check_fleet,
     load_profile,
+    measured_on_an_engine,
     replay,
     resolve_policies,
 )
@@ -68,6 +69,10 @@ check did not pass, so the cache model does not predict that engine.
 
 def cmd_replay(args: argparse.Namespace) -> int:
     _check_out(args.out)
+    if args.out and Path(args.out).exists() and Path(args.trace).exists() \
+            and Path(args.out).samefile(args.trace):
+        raise ConfigError("--out is the trace file itself, and the report would replace it. "
+                          "Give another file name.")
     options = ReplayOptions(
         policies=args.policies,
         replicas=args.replicas,
@@ -141,7 +146,14 @@ def cmd_crossover(args: argparse.Namespace) -> int:
     except ValueError as exc:  # traffic the generator cannot build, or the profile cannot hold
         raise ConfigError(str(exc)) from None
     if not profile.calibrated:
-        print(UNCALIBRATED_BANNER, file=sys.stderr)
+        print(NOT_CALIBRATED_BANNER if measured_on_an_engine(profile) else UNCALIBRATED_BANNER,
+              file=sys.stderr)
+    over = sum(bool(row.get("over_capacity")) for row in rows)
+    if over:
+        print(f"Warning: in {over} of {len(rows)} cells even the best policy has a p95 time to "
+              f"first token above {OVER_CAPACITY_MS / 1000:g} s. The fleet is far over its "
+              "capacity there, so the winner is only the policy that queues least. Use lower "
+              "--rates or more --replicas.", file=sys.stderr)
     payload: dict[str, Any] = {"profile": profile.provenance(), "crossover": rows}
     _emit(to_json(payload, indent=2), args.out)
     return 0
@@ -149,7 +161,13 @@ def cmd_crossover(args: argparse.Namespace) -> int:
 
 def cmd_calibrate(args: argparse.Namespace) -> int:
     """Fit a profile to a running vLLM, check the cache model against it, and write the profile."""
-    from .calib.calibrate import MIN_DECODE_TOKENS, CalibrationError, Engine, calibrate
+    from .calib.calibrate import (
+        MIN_DECODE_TOKENS,
+        MIN_TOKEN_IDS,
+        CalibrationError,
+        Engine,
+        calibrate,
+    )
 
     _check_engine(args.engine)
     # Checked now: the measurements take minutes, and a profile that cannot be written loses them.
@@ -181,9 +199,16 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
         raise ConfigError("--timeout must be a number of seconds above 0")
     if not (math.isfinite(args.max_error) and args.max_error >= 0):
         raise ConfigError("--max-error must be a number of at least 0")
+    if lo_hi[1] - lo_hi[0] < MIN_TOKEN_IDS:
+        raise ConfigError(f"--token-range must span at least {MIN_TOKEN_IDS:,} token ids, so "
+                          "that two random prompts do not share their blocks")
+    for flag in ("--prefill-lengths", "--decode-batches", "--decode-contexts"):
+        if len(set(lists[flag])) < 2:
+            raise ConfigError(f"{flag} needs at least two different values: a cost is fitted "
+                              "from the difference between them")
     try:
         profile, ok = calibrate(
-            Engine(args.engine, timeout_s=args.timeout),
+            Engine(args.engine, timeout_s=args.timeout, api_key=_api_key(args)),
             model=args.model, gpu=args.gpu, name=args.name, kv_blocks=args.kv_blocks,
             block_size=args.block_size, max_num_seqs=args.max_num_seqs,
             prefill_lengths=lists["--prefill-lengths"], reps=args.reps,
@@ -194,9 +219,17 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
             decode_tokens=args.decode_tokens, check_sessions=args.check_sessions,
             check_turns=args.check_turns, max_error=args.max_error, seed=args.seed,
             token_range=(lo_hi[0], lo_hi[1]),
+            log=_say,
         )
     except CalibrationError as exc:
         print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        # Requests under way would hold the command until each of them times out.
+        print("stopped. No profile was written.", file=sys.stderr, flush=True)
+        os._exit(130)
+    except ANSWER_ERRORS as exc:
+        print(f"error: {_unknown_answer(exc)}", file=sys.stderr)
         return 2
     text = json.dumps(profile, indent=1) + "\n"
     out, kept = Path(args.out), None
@@ -208,8 +241,8 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
     except OSError as exc:
         # The measurements took minutes. Print the profile so that they are not lost.
         print(text)
-        print(f"error: could not write {str(out)!r}: {exc}. The profile is printed above: save "
-              "it to a file.", file=sys.stderr)
+        print(f"error: could not write {str(out)!r}: {exc}. The profile is printed above"
+              f"{'' if ok else ' (it is not calibrated)'}: save it to a file.", file=sys.stderr)
         return 2
     if ok:
         print(f"wrote {out} — calibrated. Use it: kvsim replay <trace> --profile {out}")
@@ -227,11 +260,16 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
         return EXIT_NOT_CALIBRATED
     if profile["calibration_error"] > args.max_error:
         why = (f"it missed this engine's hit rate by {profile['calibration_error']:.2%} (limit "
-               f"{args.max_error:.0%})")
-    else:
+               f"{args.max_error:.2%})")
+    elif check["cached_tokens_compared"] > check["cached_tokens_equal"]:
         differing = check["cached_tokens_compared"] - check["cached_tokens_equal"]
         why = (f"{differing} of {check['cached_tokens_compared']} requests' cached-token counts "
                "differ")
+    else:
+        why = (f"the engine counted {check['measured']['hits']:,.0f} cached tokens in total and "
+               f"the model {check['predicted']['hits']:,}. This engine does not report cached "
+               "tokens for each request (--enable-prompt-tokens-details), so the total must be "
+               "exact")
     print(
         f"wrote {out} — not calibrated: the cache model does not predict this engine; {why}. "
         "Its timings are measured, but its hit rates would not be. Check --block-size and the "
@@ -242,11 +280,34 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
 
 
 def _holds_calibrated_profile(path: Path) -> bool:
-    """Whether the file is a profile that passed its cache check."""
+    """Whether the file is a profile that passed its cache check.
+
+    Only a regular file of a profile's size is read: /dev/full, for one, never ends.
+    """
     try:
+        if not path.is_file() or path.stat().st_size > 50_000_000:
+            return False
         return json.loads(path.read_text(encoding="utf-8-sig")).get("calibrated") is True
     except (OSError, ValueError, AttributeError, RecursionError):
         return False
+
+
+ANSWER_ERRORS = (TypeError, AttributeError, KeyError, IndexError, ValueError)
+"""What reading an answer of an unexpected shape can raise, where no check foresaw the shape."""
+
+
+def _unknown_answer(exc: Exception) -> str:
+    return ("the engine answered in a form this command does not know "
+            f"({type(exc).__name__}: {exc}). Is it a vLLM server with its OpenAI API?")
+
+
+def _api_key(args: argparse.Namespace) -> str | None:
+    return args.api_key or os.environ.get("VLLM_API_KEY") or None
+
+
+def _say(*parts: object) -> None:
+    """A progress line, written at once: through a pipe nothing would show until the end."""
+    print(*parts, flush=True)
 
 
 def cmd_profiles(args: argparse.Namespace) -> int:
@@ -260,10 +321,14 @@ def cmd_profiles(args: argparse.Namespace) -> int:
 
         _check_engine(args.engine)
         try:
-            info = probe(Engine(args.engine), model=args.model, block_size=args.block_size,
-                         max_num_seqs=args.max_num_seqs)
+            info = probe(Engine(args.engine, api_key=_api_key(args)), model=args.model,
+                         block_size=args.block_size, max_num_seqs=args.max_num_seqs,
+                         need_capacity=False)
         except CalibrationError as exc:
             print(f"error: {exc}", file=sys.stderr)
+            return 2
+        except ANSWER_ERRORS as exc:
+            print(f"error: {_unknown_answer(exc)}", file=sys.stderr)
             return 2
         # A value the engine did not report is unknown, not the default that stood in for it.
         read = {"model": info.model, "engine_version": info.version,
@@ -367,8 +432,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="how many times each policy and replica count is run, each with another "
                         "seed for the policies' random tie-breaks (default: %(default)s, at most "
                         f"{MAX_SEEDS:,}). A configuration meets the target only if every run does")
-    r.add_argument("--block-size", type=int, default=16,
-                   help="tokens in one cache block; must be the profile's (default: %(default)s)")
+    r.add_argument("--block-size", type=int, default=None,
+                   help="tokens in one cache block (default: the profile's). A value that is "
+                        "not the profile's is refused")
     r.add_argument("--format-in", default="vllm-jsonl", choices=sorted(adapters.REGISTRY),
                    help="the kind of file the trace is (default: %(default)s)")
     r.add_argument("--token-scale", type=float, default=None,
@@ -443,6 +509,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--engine", default=None,
                    help="a running vLLM to read the model, version, block size and max_num_seqs "
                         "from; the GPU is not served over HTTP, so give --gpu as well")
+    p.add_argument("--api-key", default=None,
+                   help="the engine's API key, if it wants one (default: $VLLM_API_KEY)")
     p.set_defaults(func=cmd_profiles)
 
     cal = sub.add_parser(
@@ -451,6 +519,8 @@ def build_parser() -> argparse.ArgumentParser:
     cal.add_argument("--engine", default="http://localhost:8000",
                      help="the vLLM server's address, with or without the /v1 of its API")
     cal.add_argument("--out", required=True, help="where to write the profile (.json)")
+    cal.add_argument("--api-key", default=None,
+                     help="the engine's API key, if it wants one (default: $VLLM_API_KEY)")
     cal.add_argument("--model", default=None, help="served model name (default: /v1/models)")
     cal.add_argument("--gpu", default=None, help="GPU name for the profile (default: nvidia-smi "
                      "when the engine is local)")
@@ -491,16 +561,45 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+OUT_OF_MEMORY = {
+    "generate": "error: this trace needs more memory than this machine has. Use fewer --sessions "
+                "or --turns.",
+    "calibrate": "error: this run needs more memory than this machine has.",
+}
+"""What to say when a command runs out of memory. The others keep a fleet's caches in memory."""
+
+
+def _text_streams() -> None:
+    """Make sure the report can be printed where the output's encoding is not UTF-8.
+
+    The report has characters such as ≤ and ₹. Python on Windows encodes redirected output as
+    cp1252, which has neither, and the whole run would end in a traceback. Output that goes to a
+    file or a pipe is written as UTF-8. A terminal keeps its encoding, and a character it does
+    not have is replaced.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        encoding = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
+        if encoding in ("utf8", "") or not hasattr(stream, "reconfigure"):
+            continue
+        if stream.isatty():
+            stream.reconfigure(errors="replace")
+        else:
+            stream.reconfigure(encoding="utf-8")
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    _text_streams()
     try:
         return int(args.func(args))
     except ConfigError as exc:
         raise SystemExit(f"error: {exc}") from None
     except MemoryError:
-        raise SystemExit("error: this run needs more memory than this machine has. Each replica "
-                         "keeps its own cache, so use fewer replicas, a shorter trace or a "
-                         "profile with fewer KV blocks.") from None
+        raise SystemExit(OUT_OF_MEMORY.get(
+            args.command,
+            "error: this run needs more memory than this machine has. Each replica keeps its "
+            "own cache, so use fewer replicas, a shorter trace or a profile with fewer KV "
+            "blocks.")) from None
 
 
 if __name__ == "__main__":

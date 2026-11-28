@@ -32,6 +32,7 @@ SECTION_FIELDS = {
                 "date", "note"),
     "slo": ("ttft_p95_ms", "tpot_p95_ms", "source", "date", "note"),
 }
+TOP_FIELDS = ("schema_version", "currency", "fx", "compute", "slo", "excluded", "note")
 SCHEMA_VERSION = 1
 # Upper limits, so that a typo cannot give an infinite cost: the product of the two stays finite.
 MAX_PRICE_PER_HOUR_USD = 1e6
@@ -84,6 +85,16 @@ class CostModel:
         if not isinstance(raw, dict) or not all(
                 isinstance(raw.get(s), dict) for s in SECTION_FIELDS):
             raise ValueError("a cost model needs the sections fx, compute and slo")
+        for key in raw:
+            if key in TOP_FIELDS:
+                continue
+            # A line of a section that lost its indent is read as a field of the file itself.
+            home = next((s for s, known in SECTION_FIELDS.items() if key in known), None)
+            if home:
+                raise ValueError(f"{key} is at the top level of the file, where it is not read. "
+                                 f"It belongs under {home}: indent it")
+            raise ValueError(f"{key} is not a field of a cost model. The top level holds: "
+                             f"{', '.join(TOP_FIELDS)}")
         for section, known in SECTION_FIELDS.items():
             unknown = sorted(str(k) for k in raw[section] if k not in known)
             if unknown:
@@ -167,7 +178,10 @@ def _number(section: dict[str, Any], key: str, where: str) -> float:
     value = _present(section, key, where)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{where} must be a number, got {value!r}")
-    return float(value)
+    try:
+        return float(value)
+    except OverflowError:  # a whole number of hundreds of digits
+        raise ValueError(f"{where} is too large to be a number") from None
 
 
 def _find_tbd(node: Any, path: str = "", seen: set[int] | None = None) -> list[str]:

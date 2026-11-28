@@ -29,7 +29,7 @@ compute:
   # a number that corresponds to no real deployment — the interpolation ADR-010 forbids.
   provider: AWS EC2
   region: us-east-1
-  gpus_per_instance: 1
+  gpus_per_instance: 1     # a replica uses one GPU; an instance with more is paid for whole
   price_per_hour_usd: 0.526  # On-Demand, Linux
   # AWS's own page confirms the spec (https://aws.amazon.com/ec2/instance-types/g4/) but no longer
   # lists prices; this mirror of the AWS Price List API showed $0.526, "Updated 9/22/2026".
@@ -49,9 +49,11 @@ slo:
   date: 2026-09-22
   # ⚠️ THE OTHER HALF. The same MLPerf row reads "TTFT/TPOT: 2000 ms/100 ms": it also limits the
   # time per output token — "the average interval between all the tokens generated", per request.
-  # It is NOT enforced here: every result registered up to 2026-10-05 is on the first token alone,
+  # This file does not set it: every result registered up to 2026-10-05 is on the first token alone,
   # and on that target a live T4 took 134–521 ms per token (C3). The simulator measures it for
-  # every run; uncommenting the next line makes it part of the SLO, at p95 like the first half.
+  # every run. `kvsim replay` applies it on its own, at 100 ms, when this file sets none
+  # (`--tpot-slo-ms 0` turns it off). Uncommenting the next line, with its indent, sets it here, at
+  # p95 like the first half, and `--tpot-slo-ms` then replaces it.
   # What that does to the replica counts: docs/09-hypotheses.md, T1 and T2.
   # tpot_p95_ms: 100
 
@@ -68,6 +70,9 @@ excluded:
 #
 #   ₹ per 1k successful requests
 #     = (replicas × price_per_hour_usd × usd_to_inr) ÷ successful_requests_per_hour × 1000
+#
+# With `gpus_per_instance` above 1, `replicas` in this formula is the number of whole instances:
+# replicas ÷ gpus_per_instance, rounded up.
 #
 # `replicas` is the axis being swept, so cost is not a constant multiplier — which is the whole
 # point of H5: the recommendation may save money by REMOVING a replica.

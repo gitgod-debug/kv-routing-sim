@@ -499,8 +499,11 @@ def test_an_empty_prompt_is_skipped_and_counted(tmp_path):
             _vllm("ok", 3)]
     stats = TraceStats()
     out = list(adapters.get("vllm-jsonl").read(_jsonl(tmp_path, rows), stats=stats))
-    assert [r.request_id for r in out] == ["ok"]
-    assert stats.skip_reasons == {"empty_prompt": 3}
+    # A count of 0 beside two token ids is a wrong count, not an empty prompt: the ids are read.
+    assert [(r.request_id, r.prompt_tokens) for r in out] == [("count", 2), ("ok", 32)]
+    assert stats.skip_reasons == {"empty_prompt": 2}
+    assert stats.assumed == {"prompt_count_differs_from_token_ids": 1,
+                             "max_tokens_as_output_length": 1}
     chat = [{"id": "empty", "created": 0, "messages": [], "max_tokens": 4},
             {"id": "ok", "created": 1, "messages": [{"role": "user", "content": "hi"}],
              "max_tokens": 4}]
@@ -535,7 +538,10 @@ def test_one_bad_record_is_skipped_never_a_traceback(tmp_path):
     ]
     stats = TraceStats()
     out = list(adapters.get("vllm-jsonl").read(_jsonl(tmp_path, base), stats=stats))
-    assert [r.request_id for r in out] == ["ok"] and stats.skip_reasons == {"invalid_record": 5}
+    # A count that cannot be read is no count. It does not cost a record that has its token ids.
+    assert [r.request_id for r in out] == ["text-count", "ok"]
+    assert stats.skip_reasons == {"invalid_record": 4}
+    assert stats.assumed == {"prompt_count_differs_from_token_ids": 1}
 
     def moon(**row):
         return {"timestamp": 0, "input_length": 512, "output_length": 1, "hash_ids": [1], **row}
@@ -789,6 +795,7 @@ def test_a_token_count_beside_text_sets_the_length_and_keeps_the_shared_prefix(t
     assert counted[0].block_hashes == counted[1].block_hashes == counted[2].block_hashes
     assert stats.as_dict()["prompt_text"] == {
         "requests": 3, "requests_with_a_token_count": 3, "tokens_per_stand_in_token": 2.0,
+        "typical_count_per_stand_in_token": 2.0, "requests_with_a_count_far_from_it": 0,
         "log_prompt_tokens": 6 * stand_in, "stand_in_tokens": 3 * stand_in}
 
 
@@ -798,11 +805,14 @@ def test_one_factor_for_the_whole_log_so_that_a_longer_prompt_still_extends_a_sh
     longer = WORDS + " and then some more text that only the second turn has " * 20
     (alone,) = adapters.get("openai-log").read(_jsonl(
         tmp_path, [_chat("a", 0, WORDS)], "one.jsonl"))
+    (both,) = adapters.get("openai-log").read(_jsonl(
+        tmp_path, [_chat("b", 0, longer)], "both.jsonl"))
     stats = TraceStats()
     a, b = adapters.get("openai-log").read(_jsonl(tmp_path, [
-        _chat("a", 0, WORDS, count=900), _chat("b", 1, longer, count=1500)]), stats=stats)
+        _chat("a", 0, WORDS, count=round(1.5 * alone.prompt_tokens)),
+        _chat("b", 1, longer, count=round(1.5 * both.prompt_tokens))]), stats=stats)
     scale = stats.prompt_text["tokens_per_stand_in_token"]
-    assert scale > 1 and len(alone.block_hashes) > 0
+    assert scale == pytest.approx(1.5, abs=0.001) and len(alone.block_hashes) > 0
     shared = 0
     for x, y in zip(a.block_hashes, b.block_hashes, strict=False):
         if x != y:
@@ -811,7 +821,8 @@ def test_one_factor_for_the_whole_log_so_that_a_longer_prompt_still_extends_a_sh
     # All of turn one but its last, partly filled block.
     assert shared >= len(a.block_hashes) - 1
     # The lengths add up to what the log says, within the rounding of two requests.
-    assert abs(a.prompt_tokens + b.prompt_tokens - 2400) <= 2
+    assert abs(a.prompt_tokens + b.prompt_tokens
+               - 1.5 * (alone.prompt_tokens + both.prompt_tokens)) <= 2
 
 
 def test_a_count_that_agrees_with_the_text_changes_nothing(tmp_path):
@@ -893,7 +904,7 @@ def test_a_zero_among_epoch_times_is_skipped_and_does_not_stretch_the_trace(tmp_
     stats = TraceStats()
     out = list(adapters.get("vllm-jsonl").read(_jsonl(tmp_path, rows), stats=stats))
     assert [(r.request_id, r.arrival_ts) for r in out] == [("a", 0.0), ("b", 5.0)]
-    assert stats.skip_reasons == {"timestamp_far_before_the_rest": 2}
+    assert stats.skip_reasons == {"timestamp_far_from_the_rest": 2}
     # Times from any start keep their zero.
     rows = [_vllm("a", 0), _vllm("b", 5)]
     assert [r.arrival_ts for r in adapters.get("vllm-jsonl").read(
@@ -967,8 +978,9 @@ def test_a_number_too_large_to_count_anything_skips_the_record(tmp_path):
             _vllm("text", 3, out="9" * 25), {**_vllm("count", 4), "num_prompt_tokens": 1e300}]
     stats = TraceStats()
     out = list(adapters.get("vllm-jsonl").read(_jsonl(tmp_path, rows), stats=stats))
-    assert [r.request_id for r in out] == ["ok"]
-    assert stats.skip_reasons == {"invalid_record": 4}
+    # An answer length that is no count skips the record. A prompt count that is none is ignored.
+    assert [r.request_id for r in out] == ["ok", "count"]
+    assert stats.skip_reasons == {"invalid_record": 3}
 
 
 def test_what_the_reader_assumed_is_counted_for_the_records_it_keeps(tmp_path):
@@ -983,7 +995,7 @@ def test_what_the_reader_assumed_is_counted_for_the_records_it_keeps(tmp_path):
     out = list(adapters.get("vllm-jsonl").read(_jsonl(tmp_path, rows), stats=stats))
     assert [r.request_id for r in out] == ["a", "kept"]
     assert stats.assumed == {"max_tokens_as_output_length": 1}
-    assert stats.skip_reasons == {"timestamp_far_before_the_rest": 1}
+    assert stats.skip_reasons == {"timestamp_far_from_the_rest": 1}
 
 
 def test_an_empty_list_of_ids_beside_text_is_read_as_text(tmp_path):
@@ -994,3 +1006,98 @@ def test_an_empty_list_of_ids_beside_text_is_read_as_text(tmp_path):
     a, b = adapters.get("vllm-jsonl").read(_jsonl(tmp_path, rows), stats=stats)
     assert a.block_hashes == b.block_hashes and a.prompt_tokens == b.prompt_tokens > 0
     assert stats.prompt_text["requests"] == 2
+
+
+# The check of release 0.2.1, first round: what three reviewers found on a clean install.
+
+
+def test_stray_times_at_either_edge_are_skipped_and_a_second_burst_is_not(tmp_path):
+    """Only a zero was looked for. The zero time of another clock (year 1), 2038-01-19 and the
+    year 9999 each stretched the trace over years, with no warning."""
+    from kv_routing_sim.traces.adapters.base import stray_times
+
+    start = 1_780_000_000
+    good = [_vllm(f"g{i}", start + i) for i in range(80)]
+    strays = [_vllm("year-1", -62_135_596_800), _vllm("2038", 2_147_483_647),
+              _vllm("9999", "9999-12-31T23:59:59Z"), _vllm("zero", 0)]
+    stats = TraceStats()
+    out = list(adapters.get("vllm-jsonl").read(_jsonl(tmp_path, good + strays), stats=stats))
+    assert len(out) == 80 and out[-1].arrival_ts == 79.0
+    assert stats.skip_reasons == {"timestamp_far_from_the_rest": 4}
+    # Two records at one far instant are a group, and a group more than a year away is stray.
+    assert sorted(stray_times([start + i for i in range(80)] + [0.0, 0.0])) == [80, 81]
+    # A second burst a week later is traffic. So is one request five days after five hours.
+    week = 7 * 86_400.0
+    assert stray_times([float(i) for i in range(100)] + [week + i for i in range(5)]) == []
+    assert stray_times([i * 600.0 for i in range(30)] + [5 * 86_400.0]) == []
+    assert stray_times([0.0, 1.0, 500.0]) == [] and stray_times([0.0, 3600.0]) == []
+    # A log that is all in milliseconds has no minority to drop, and is refused as before.
+    with pytest.raises(ValueError, match="too large to be seconds"):
+        list(adapters.get("vllm-jsonl").read(_jsonl(
+            tmp_path, [_vllm(f"m{i}", (start + i) * 1000) for i in range(30)], "ms.jsonl")))
+
+
+def test_one_wrong_count_does_not_move_every_prompt(tmp_path):
+    """The factor came from the totals, so one count of two billion made every prompt 16 times
+    longer. It is the median of each request's own ratio now."""
+    (plain,) = adapters.get("openai-log").read(_jsonl(
+        tmp_path, [_chat("a", 0, WORDS)], "plain.jsonl"))
+    rows = [_chat(f"q{i}", i, WORDS, count=round(1.5 * plain.prompt_tokens)) for i in range(9)]
+    rows.append(_chat("wrong", 9, WORDS, count=2_000_000_000))
+    stats = TraceStats()
+    out = list(adapters.get("openai-log").read(_jsonl(tmp_path, rows), stats=stats))
+    assert {r.prompt_tokens for r in out} == {round(1.5 * plain.prompt_tokens)}
+    assert stats.prompt_text["tokens_per_stand_in_token"] == pytest.approx(1.5, abs=0.001)
+    assert stats.prompt_text["requests_with_a_count_far_from_it"] == 1
+
+
+def test_text_without_spaces_shares_what_it_shares(tmp_path):
+    """Chinese text, or a line of JSON, has no spaces. It was hashed as one word, so a prompt
+    that grew by one character shared nothing with the prompt it grew from."""
+    system = "提示词" * 400  # 1,200 characters, no space
+    rows = [{"request_id": f"r{i}", "timestamp": i, "prompt": system + "问题" * (5 * (i + 1)),
+             "num_generated_tokens": 4} for i in range(3)]
+    a, b, c = adapters.get("vllm-jsonl").read(_jsonl(tmp_path, rows))
+    shared = 1200 // 4 // 16  # the system prompt, in pieces of four characters, in full blocks
+    assert a.block_hashes[:shared] == b.block_hashes[:shared] == c.block_hashes[:shared]
+    assert a.block_hashes[:shared + 1] != b.block_hashes[:shared + 1] or len(a.block_hashes) > 0
+    assert b.prompt_tokens > a.prompt_tokens
+
+
+def test_the_reader_says_which_fields_it_read(tmp_path):
+    """A log with the prompt under `input` and the answer under `text` was replayed with the
+    answers as its prompts: `text` was a name of the prompt. So was `token_ids`, which holds
+    the answer's tokens in vLLM's own responses."""
+    rows = [{"time": i, "input": WORDS, "text": "the answer", "token_ids": [5, 6, 7],
+             "completion_tokens": 3, "conversation_id": "c"} for i in range(3)]
+    stats = TraceStats()
+    out = list(adapters.get("vllm-jsonl").read(_jsonl(tmp_path, rows), stats=stats))
+    assert len(out) == 3 and out[0].prompt_tokens > 500  # the prompt, not the three answer ids
+    assert stats.fields_read == {"the time": ["time"], "the prompt": ["input"],
+                                 "the answer's length": ["completion_tokens"],
+                                 "the session": ["conversation_id"]}
+    assert "fields_read" not in stats.as_dict()  # for the report, not for a results header
+    chat = [{"created": 0, "body": {"messages": [{"role": "user", "content": "hi there"}],
+                                    "max_tokens": 9}, "user": "u1"}]
+    stats = TraceStats()
+    list(adapters.get("openai-log").read(_jsonl(tmp_path, chat, "c.jsonl"), stats=stats))
+    assert stats.fields_read == {"the time": ["created"], "the prompt": ["body.messages"],
+                                 "the answer's length": ["body.max_tokens"],
+                                 "the session": ["user"]}
+
+
+@pytest.mark.parametrize("settings", [
+    {"n_sessions": 40, "turns_per_session": 5, "arrival_rate": 3.0, "seed": 4},
+    {"n_sessions": 30, "turns_per_session": 3, "arrival_rate": 0.2, "n_shared_prefixes": 4,
+     "prefix_sharing_ratio": 0.8},
+    {"n_sessions": 9, "turns_per_session": 4, "arrival_rate": 50.0, "think_time_s": 0.0},
+    {"n_sessions": 25, "turns_per_session": 2, "arrival_rate": 1.0, "prefix_sharing_ratio": 0.0},
+    {"n_sessions": 1, "turns_per_session": 1},
+])
+def test_the_report_of_a_written_trace_is_the_report_of_the_trace_in_memory(tmp_path, settings):
+    """The writer counts the sharing figures as it writes, and holds only the sessions that are
+    under way. Its report must be the one `generate` computes from the whole trace."""
+    workload = AgenticWorkload(**settings)
+    path = tmp_path / "t.jsonl"
+    assert workload.write_jsonl(str(path)) == workload.generate()[1]
+    assert path.read_text().splitlines(keepends=True) == _lines_as_sorted(workload)

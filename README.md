@@ -226,7 +226,8 @@ is on PyPI: `pip install kv-routing-sim` (see Install).
 Release 0.2.1 changes no stored result. The engine, the cache model and every number above are
 those of 0.2.0, and `python scripts/reproduce.py` gives the same files with both. A third review
 (28 November 2026) used only the package from PyPI, as a new user would. It found inputs that gave
-a wrong answer without a warning. 0.2.1 fixes them.
+a wrong answer without a warning. The fixes were then attacked by three more reviewers on a clean
+install, and what they found is fixed here too.
 
 <details>
 <summary><b>What was fixed, and what is known and not changed</b></summary>
@@ -236,33 +237,46 @@ a wrong answer without a warning. 0.2.1 fixes them.
   block) gave hit rates that were far too low. The count set the length of a prompt, the text set
   its blocks, and the tokens in between could never be a hit. With a count twice the text's
   estimate, the same prompt sent three times scored a third where two thirds is right. Now the
-  text is cut into stand-in tokens, and one factor
-  for the whole log makes their total equal the log's own count. Tool definitions and tool calls
-  are read as part of the prompt.
-- A log without session ids was sized with `session-sticky` as one of the choices, though that
-  policy then routes like `least-loaded`. The report now says so, and it says when every request
-  has the same session id.
-- The report states what it read: requests, sessions, time span and tokens. A log in the wrong
-  time unit, or a field that is not a session id, shows there first.
+  text is cut into stand-in tokens, and each of them counts as the log's typical ratio of a
+  count to its stand-ins. The ratio is a median, so one wrong count does not move every prompt.
+  Tool definitions and tool calls are read as part of the prompt. A long run of characters with
+  no space in it, such as Chinese text or a line of JSON, is cut into pieces. Before, such a run
+  that grew by one character shared nothing with the run it grew from.
+- The report now starts from what it read: requests, sessions, time span and tokens, and the
+  names of the fields it took them from. A log in the wrong time unit, or a field that is not a
+  session id, shows there first.
+- It warns when a log has no session ids, when every request has the same one, and when every
+  request has one of its own. In each case `session-sticky` has nothing to keep together. It
+  warns when the same requests are in the log twice, with or without request ids.
+- A few records whose time is far from all the others are skipped and counted: a zero, the zero
+  time of another clock, the year 9999. One such record stretched a trace over decades.
 - Token ids written as `12.0` under `prompt` were read as text. A token count that disagreed
-  with the token ids beside it was believed. One `timestamp: 0` in a log of epoch times made the
-  trace 56 years long. Each is read correctly now, or skipped and counted.
+  with the token ids beside it was believed. `text` and `token_ids` were read as names of the
+  prompt, though they hold the answer in the engine's own responses. A log read through a pipe
+  came out empty for the readers that read a file twice.
 - `--format json` now carries the same warnings as the Markdown report, in `notes`, and the
   version that wrote it.
 
 **The cost model.** `compute.gpus_per_instance` was never read, so an instance with four GPUs was
-charged once for each replica. It is read now: an instance is paid for whole. A mistyped field
-name is refused. `--tpot-slo-ms` now replaces a per-token limit set in the cost model. Before,
-`--tpot-slo-ms 0` was ignored in that case, though the help said that 0 turns the limit off. A
-target or a price given without a cost model is refused. Before, it was dropped without a word,
-because without a cost model no target is applied at all.
+charged once for each replica. It is read now: an instance is paid for whole, and the pick is
+the fewest instances, on the fewest replicas. A mistyped field name is refused, and so is a line
+of a section that lost its indent. `--tpot-slo-ms` now replaces a per-token limit set in the cost
+model. Before, `--tpot-slo-ms 0` was ignored in that case, though the help said that 0 turns the
+limit off. A target or a price given without a cost model is refused. Before, it was dropped
+without a word, because without a cost model no target is applied at all. The report prints its
+limits as they were given, and says what price the rupees were computed with.
 
 **`kvsim calibrate`.** Every run used the same random prompts. A second run against an engine
 that still held them in its cache timed cached prompts as new ones, and could fit a prefill cost
 of zero. Now every run draws new prompts, and a prompt that should be new and is found in the
-cache stops the run. The command no longer replaces a calibrated profile with one that failed
-its check, and it exits with code 3 in that case, not 1. Several options that ended in a
-traceback now end in one line.
+cache stops the run. The command also stops, with the reason, in cases where it wrote a wrong
+profile before: when a proxy holds the stream back and passes the tokens on together, when
+something else sends requests to the engine during the check, when an option contradicts what
+the engine itself reports, and when a request of the decode stage fails. A plan that cannot give
+a fit is refused before any timing, not after it. An engine that does not report cached tokens
+for each request must match the total exactly. The command no longer replaces a calibrated
+profile with one that failed its check, and it exits with code 3 in that case, not 1. It takes
+an API key.
 
 **The load weight of balanced prefix-affinity.** The tables of this page use a load weight of
 16, the weight the registered tests chose, and the command could only run its own weight, 1. The
@@ -271,14 +285,18 @@ command gives the grid's own counts for the cell of the session cost table. The 
 offers it as a policy of its own.
 
 **Smaller things.** `kvsim --version`. `smetric-local` uses the run's first-token target as its
-deadline, where it always used 2 s. `kvsim generate` writes a trace as it makes it, so a long
-trace no longer needs gigabytes of memory, and sessions 5,899 apart no longer share token ids (no
-stored result used a trace that large). An option that no routing policy takes is refused. The
-source package on PyPI no longer holds the tests: they check the results stored in this
-repository, and run from a clone.
+deadline, where it always used 2 s. `kvsim generate` writes a trace as it makes it, so the
+memory it needs grows with the sessions that overlap in time, and no longer with the length of
+the trace. Sessions 5,899 apart no longer share token ids (no stored result used a trace that
+large). `kvsim crossover` hashes its traffic in the
+profile's block size, checks every sharing ratio before it simulates any, and says when a fleet
+only queues. The report can be printed where the output is not UTF-8, as on Windows through a
+pipe. `--block-size` is the profile's unless another is asked for. An option that no routing
+policy takes is refused. The source package on PyPI no longer holds the tests: they check the
+results stored in this repository, and run from a clone.
 
-**Known, and not changed.** Each of these would change stored results, so they wait for a release
-that derives those results again.
+**Known, and not changed.** The first four would change stored results, so they wait for a
+release that derives those results again.
 - `smetric-local` breaks a tie between two idle replicas by a rounding leftover of its own
   arithmetic, not by the run's random seed. Its results move about as much as with another seed.
 - `smetric-local` counts a follow-up as "migrated" when its replica would miss the deadline.
@@ -288,6 +306,13 @@ that derives those results again.
   bit, which random arrival times do not give.
 - The AgentX reader gives sessions their start times by their position in the file. The same
   sessions in another order give a slightly different hit rate.
+- The readers of the three public trace formats trust their files, which are published
+  datasets. They do not refuse a count written as `true` or `1.5`, as the readers of your own
+  logs do. The Mooncake format has no session ids, so its reader works them out, and the AgentX
+  files have no arrival times between sessions, so its reader sets them. The report says both.
+- Milliseconds counted from zero cannot be told from seconds. The time span in the report's
+  first line is the check.
+- Text prompts stay approximate: a log with token ids is exact.
 
 </details>
 
@@ -656,9 +681,10 @@ boundary, so prompt text never enters the simulator. `kvsim --version` says whic
 One caution: a log that has text but no token ids (`--format-in openai-log`) is cut into stand-in
 tokens of about four characters. The block boundaries then differ from the engine's, so the hit
 rates are approximate, and the report says so. If the log also has the engine's token counts
-(`usage.prompt_tokens`), the prompt lengths follow those counts: one factor for the whole log makes
-the totals equal. Tool definitions and tool calls are read as part of the prompt. If you can, use
-a log with token ids or block hashes.
+(`usage.prompt_tokens`), the prompt lengths follow those counts: each stand-in token counts as
+the log's typical ratio of a count to its stand-ins, one factor for the whole log. Tool
+definitions and tool calls are read as part of the prompt. If you can, use a log with token ids
+or block hashes.
 
 **What your own log needs.** `kvsim replay` reads one request per line. For a vLLM-style log
 (`--format-in vllm-jsonl`, the default), each line is a JSON object with these fields:
@@ -668,16 +694,29 @@ a log with token ids or block hashes.
 | `timestamp` | When the request arrived, in seconds. Seconds since the epoch, seconds from any start, and ISO 8601 times all work. An ISO time without an offset is read as UTC. Epoch milliseconds are refused: read as seconds, they would make the load a thousand times lower. Milliseconds from zero cannot be told from seconds, so check the time span that the report states |
 | `prompt_token_ids` | The prompt as the engine's own token ids, after the chat template. A `prompt` given as text also works, with the caution above. The ids are the prompt: a token count beside them is not used, and the report says when the two differ |
 | `num_generated_tokens` | How many tokens the answer had. A line without it is skipped. If the line has only the request's `max_tokens`, that limit stands in, and the report says so |
-| `session_id` | Optional. Session-sticky routing needs it. Without it each request is a conversation of its own, and the report says so |
+| `session_id` | Optional. Session-sticky routing needs it. Without it each request is a conversation of its own, and the report says so. It must name a conversation: a user, a key or a request id in this field gives a wrong answer, and the report warns when every request has the same id or one of its own |
 | `request_id` | Optional. A repeated id is renamed, and the report says so |
 
-The lines can be in any order. The report starts from what it read: how many requests and
-sessions, over what time span, with how many tokens. Check that line first. If the time span is
-not your log's, the timestamps are not in seconds. The report also counts every line it could not
-use, by reason, and it warns next to its recommendation when lines were skipped, because the
-fleet is then sized for less traffic than the log had. `--format json` carries the same sentences
-in `notes`. `--format-in openai-log` reads chat-completion logs with a `usage` block. Three public
-trace formats are read as they are published: `mooncake`, `agentx` and `bailian`.
+Other names are read too: `arrival_time` or `created` for the time, `input` or `input_ids` for
+the prompt, `completion_tokens` for the answer's length, `conversation_id` for the session. The
+report's second line names the fields it read. `text` and `token_ids` are never read as the
+prompt, because in the engine's own responses they hold the answer.
+
+The lines can be in any order, and requests with the same time are replayed in the file's
+order. The report starts from what it read: how many requests and sessions, over what time span,
+with how many tokens. Check that line first. If the time span is not your log's, the timestamps
+are not in seconds. A few records whose time is far from all the others, such as a zero among
+epoch times, are skipped and counted. The report counts every line it could not use, by reason,
+and it warns next to its recommendation when lines were skipped, because the fleet is then sized
+for less traffic than the log had. It also warns when the same requests are in the log twice.
+`--format json` carries the same sentences in `notes`. A log can come through a pipe
+(`/dev/stdin`).
+
+`--format-in openai-log` reads chat-completion logs with a `usage` block. Three public trace
+formats are read as they are published: `mooncake`, `agentx` and `bailian`. The Mooncake format
+has no session ids, so its reader works the sessions out by a rule fitted to the public trace.
+An AgentX file holds each session on a clock of its own, so its reader plays 32 sessions at a
+time. The report says both, because on a file of your own they decide the answer.
 
 The profile in that command was measured for this project, on a Tesla T4 with Qwen3-4B and vLLM
 0.30.0. It ships with the package, and so does the cited cost model. Without `--profile`, the
@@ -698,7 +737,10 @@ GPU. `compute.gpus_per_instance` says how many GPUs one instance has, and an ins
 whole: five replicas on instances of four GPUs cost two instances. `--gpu-price-usd` is the price
 of one GPU. Costs are in rupees. For another currency, put its rate to one US dollar in
 `fx.usd_to_inr` and read the rupee figures as that currency. A field name that the model does
-not have is refused, so a mistyped limit cannot be ignored.
+not have is refused, at the top of the file and inside its sections, so a mistyped limit cannot
+be ignored. When an instance holds several GPUs, replica counts on the same number of instances
+cost the same to run, so the recommendation is the fewest instances, and on them the fewest
+replicas.
 
 **The target has two halves by default:** p95 time to first token ≤ 2 s, from the cost model, and
 p95 time per output token ≤ 100 ms, from the command (`--tpot-slo-ms`, and `0` turns that half
@@ -717,11 +759,23 @@ kvsim calibrate --engine http://localhost:8000 --out mine.json
 kvsim replay trace.jsonl --policies all --replicas 1-8 --profile mine.json --cost-model default
 ```
 
+Start vLLM with `--enable-prompt-tokens-details` as well. The check then compares the cached
+tokens of every request. Without that flag the engine gives only a total, and the total must be
+exact.
+
 If the cache check misses (by more than 5%, or on the cached tokens of any single request), the
 profile is written but not marked as calibrated, and the command exits with code 3. It does not
 replace a calibrated profile: it writes next to it, as `mine.not-calibrated.json`. Every run sends
 new random prompts, so that the engine's cache cannot hold them from an earlier run. `--seed`
 repeats a run's prompts, and is only right for an engine that has been restarted.
+
+Calibrate an idle engine, and reach it directly. The command stops when something else sends
+requests during its check, and when a proxy holds the stream back and passes the tokens on
+together: neither gives the engine's own timings. `--block-size`, `--kv-blocks` and
+`--max-num-seqs` are for an engine that does not report those values, and are refused when they
+contradict it. `--api-key` (or `VLLM_API_KEY`) is sent to an engine that wants one. Where the
+engine runs in its development mode, the command empties its prefix cache before the check, and
+says so.
 
 **Tested on a real T4 in three registered tests: C1, C3 and C4. C4 is described further down.**
 - **C1:** its cache check was exact for the cached tokens of all 48 requests (9,840 of 13,776

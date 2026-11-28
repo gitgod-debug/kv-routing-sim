@@ -63,6 +63,9 @@ class TraceStats:
     # For a log that gave prompts as text: how many, and how many real tokens one stand-in token
     # was counted as, from the log's own token counts.
     prompt_text: dict[str, float] | None = None
+    # For a log read by field names: which of the log's own names each part was read from, most
+    # used first. It is for the report, and is not written into a results header.
+    fields_read: dict[str, list[str]] = field(default_factory=dict)
 
     def skip(self, reason: str) -> None:
         self.skipped_lines += 1

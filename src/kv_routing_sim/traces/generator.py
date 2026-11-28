@@ -168,19 +168,23 @@ class AgenticWorkload:
         )
         achieved_total = sharing_ratio(r.block_hashes for r in requests)
         duration = requests[-1].arrival_ts if requests else 0.0
+        mean_prompt = (sum(r.prompt_tokens for r in requests) / len(requests)
+                       if requests else 0.0)
+        return requests, self._report(len(requests), achieved_cross, achieved_total, duration,
+                                      mean_prompt)
+
+    def _report(self, requests: int, achieved_cross: float, achieved_total: float,
+                duration: float, mean_prompt_tokens: float) -> dict[str, object]:
+        """The report of a trace, from the five numbers that describe what was produced."""
         report: dict[str, object] = {
             "requested_prefix_sharing_ratio": self.prefix_sharing_ratio,
             "achieved_cross_session_sharing": round(achieved_cross, 6),
             "achieved_total_block_reuse": round(achieved_total, 6),
             "shared_prefix_tokens": self.shared_prefix_tokens,
-            "requests": len(requests),
+            "requests": requests,
             "sessions": self.n_sessions,
             "trace_duration_s": round(duration, 3),
-            "mean_prompt_tokens": (
-                round(sum(r.prompt_tokens for r in requests) / len(requests), 1)
-                if requests
-                else 0.0
-            ),
+            "mean_prompt_tokens": round(mean_prompt_tokens, 1) if requests else 0.0,
             "block_size": self.block_size,
             "seed": self.seed,
         }
@@ -196,51 +200,89 @@ class AgenticWorkload:
                 "shared_prefix_blocks": prefix_blocks,
                 "shared_working_set_blocks": used * prefix_blocks,
             })
-        return requests, report
+        return report
 
     def write_jsonl(self, path: str) -> dict[str, object]:
-        """Write the trace as vLLM-style JSONL with the real token ids.
+        """Write the trace as vLLM-style JSONL with the real token ids, and return its report.
 
         `NormalizedRequest` drops token ids, so writing a trace regenerates them from the same
         loop. They are what a live engine will be sent, so they are engine-safe by default
-        (`token_id_range`). Requests are written as they are generated, one session's next turn at
-        a time, so the memory needed is one prompt for each session and not the whole trace.
+        (`token_id_range`).
+
+        The trace is written as it is generated. A session is opened when the first of its
+        requests is due and dropped after its last, and the report's sharing figures are counted
+        along the way. So the memory needed grows with the sessions that overlap in time and with
+        the distinct blocks of the trace, not with its requests. The report is the one that
+        `generate` gives.
 
         Raises:
             ValueError: the arrival rate spreads the sessions over so many years that the
                 timestamps would be read back as milliseconds.
         """
-        _, report = self.generate()
-        if float(report["trace_duration_s"]) >= LARGEST_SECONDS:
-            years = float(report["trace_duration_s"]) / 31_557_600
+        last = self._session_starts()[-1] + (self.turns_per_session - 1) * self.think_time_s
+        if last >= LARGEST_SECONDS:
             raise ValueError(
-                f"at this arrival rate the trace spans {years:,.0f} years, and timestamps that "
-                "large are refused when the trace is read. Use a higher rate or fewer sessions.")
+                f"at this arrival rate the trace spans {last / 31_557_600:,.0f} years, and "
+                "timestamps that large are refused when the trace is read. Use a higher rate "
+                "or fewer sessions.")
+        # For each block: how often it occurs, and the one session that has it (None once a
+        # second session has it too). From these come the two sharing figures of the report.
+        occurrences: dict[int, int] = {}
+        owner: dict[int, str | None] = {}
+        requests = blocks = prompt_tokens = 0
+        duration = 0.0
         with open(path, "w", encoding="utf-8") as fh:
-            # A generator, so that a line is written before the next request is built.
-            fh.writelines(
-                json.dumps({
+            for req, ids in self.iter_with_tokens():
+                fh.write(json.dumps({
                     "request_id": req.request_id,
                     "timestamp": req.arrival_ts,
                     "session_id": req.session_id,
                     "num_prompt_tokens": req.prompt_tokens,
                     "num_generated_tokens": req.output_tokens,
                     "prompt_token_ids": ids,
-                }) + "\n"
-                for req, ids in self.iter_with_tokens()
-            )
-        return report
+                }) + "\n")
+                requests += 1
+                prompt_tokens += req.prompt_tokens
+                duration = req.arrival_ts
+                blocks += len(req.block_hashes)
+                for block in req.block_hashes:
+                    occurrences[block] = occurrences.get(block, 0) + 1
+                    if owner.setdefault(block, req.session_id) != req.session_id:
+                        owner[block] = None
+        shared = sum(n for block, n in occurrences.items() if owner[block] is None)
+        return self._report(
+            requests,
+            shared / blocks if blocks else 0.0,
+            (blocks - len(occurrences)) / blocks if blocks else 0.0,
+            duration,
+            prompt_tokens / requests if requests else 0.0,
+        )
 
     def iter_with_tokens(self) -> Iterator[tuple[NormalizedRequest, list[int]]]:
         """Return every request with the token ids an engine must be sent, in arrival order.
 
-        A session's turns come in time order, so the sessions are merged, not sorted: the order
-        is that of a stable sort of the whole trace by arrival time, with one pending request per
-        session in memory.
+        The order is that of a stable sort of the whole trace by arrival time: by time, then by
+        session, then by turn. Sessions start in rising time, so a session is opened only when
+        its first request is due. What is held in memory is one pending request for each session
+        that is under way.
         """
         starts = self._session_starts()
-        return heapq.merge(*(self._session(s, start) for s, start in enumerate(starts)),
-                           key=lambda pair: pair[0].arrival_ts)
+        pending: list[tuple] = []  # (arrival time, session, turn, request, ids, the session)
+        opened = 0
+
+        def push(session: int, turn: int, turns: Iterator) -> None:
+            item = next(turns, None)
+            if item is not None:
+                heapq.heappush(pending, (item[0].arrival_ts, session, turn, *item, turns))
+
+        while pending or opened < self.n_sessions:
+            while opened < self.n_sessions and (
+                    not pending or round(starts[opened], 6) <= pending[0][0]):
+                push(opened, 0, self._session(opened, starts[opened]))
+                opened += 1
+            _, session, turn, request, ids, turns = heapq.heappop(pending)
+            yield request, ids
+            push(session, turn + 1, turns)
 
     def _session_starts(self) -> list[float]:
         """When each session starts. Poisson arrivals: exponential gaps between the starts."""

@@ -10,6 +10,7 @@ import datetime
 import gzip
 import json
 import math
+import statistics
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Protocol
@@ -26,10 +27,20 @@ LINE_ERRORS = (ValueError, RecursionError)
 # one below the second (1973) is a missing time written as 0, not a request of that year.
 EPOCH_FROM = 1e9
 NOT_AN_EPOCH_TIME = 1e8
+# Stray times: a few records at one edge of the log, far from all the others. One record is stray
+# when it is more than a day from the rest, and a group of up to one record in twenty when it is
+# more than a year from the rest. In both cases the distance must also be more than a hundred
+# times the span of the log's middle. The zero time of another clock, the year 9999 and
+# 2038-01-19 are such times. Replayed as they are, they would stretch the trace over years.
+STRAY_DAY_S = 86_400.0
+STRAY_YEAR_S = 31_557_600.0
+STRAY_GAP_FACTOR = 100
+STRAY_SHARE = 20
 # A log with prompt text and token counts says how many real tokens one stand-in token is. Within
-# 2% the stand-ins are taken as they are. Beyond a factor of 16 the text is not the whole prompt.
+# 2% the stand-ins are taken as they are. The factor has wide limits, only so that it stays a
+# number that can be worked with.
 TEXT_SCALE_TOLERANCE = 0.02
-TEXT_SCALE_RANGE = (1 / 16, 16.0)
+TEXT_SCALE_RANGE = (1 / 1024, 1024.0)
 # No request has this many tokens. A larger count is 1e308 or a number of thirty digits, which a
 # log holds where a value went wrong, and it would print as hundreds of digits in a message.
 LARGEST_COUNT = 2**40
@@ -141,6 +152,45 @@ def printable(text: str) -> str:
     return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
+def usable_count(value: Any) -> int | None:
+    """A token count that a log gives beside a prompt, or None if it gives none that can be used.
+
+    Zero, a negative number and "n/a" are not counts of a prompt that is there.
+    """
+    if value is None:
+        return None
+    try:
+        number = whole_number(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+def stray_times(times: list[float]) -> list[int]:
+    """Positions of the records whose time is far from all the others (see `STRAY_SHARE`).
+
+    A second burst of traffic some days after the first is not stray: its records are a group,
+    and a group must be more than a year away.
+    """
+    n = len(times)
+    if n < 3:
+        return []
+    order = sorted(range(n), key=times.__getitem__)
+    t = [times[k] for k in order]
+    edge = max(1, n // STRAY_SHARE)
+    middle = t[edge:n - edge]
+    span = middle[-1] - middle[0]
+
+    def far(gap: float, records: int) -> bool:
+        least = STRAY_DAY_S if records == 1 else STRAY_YEAR_S
+        return gap > least and gap > STRAY_GAP_FACTOR * span
+
+    # On each side, the most records (up to `edge`) that one far gap cuts off from the rest.
+    low = next((k for k in range(edge, 0, -1) if far(t[k] - t[k - 1], k)), 0)
+    high = next((k for k in range(edge, 0, -1) if far(t[n - k] - t[n - k - 1], k)), 0)
+    return order[:low] + order[n - high:]
+
+
 def _read_rows(
     path: str | Path, mapper: RecordMapper, block_size: int, salt: int, text_scale: float,
 ) -> tuple[list[tuple], TraceStats]:
@@ -152,10 +202,12 @@ def _read_rows(
         say what the reader assumed for that record, so that they are counted only for the
         records that are kept: whether the prompt came as text, the token count the log gave
         for it and its stand-in tokens, whether `max_tokens` stood in for the answer's length,
-        and whether a count disagreed with the token ids.
+        whether a count disagreed with the token ids, and the names of the fields it was read
+        from.
     """
     stats = TraceStats()
     rows = []
+
     with open_maybe_gzip(path) as fh:
         for index, line in enumerate(fh):
             line = line.strip()
@@ -212,8 +264,6 @@ def _read_rows(
                     raise TypeError("token ids must be a list")
                 if not all(type(t) is int for t in token_ids):  # plain integers need no reading
                     token_ids = [whole_number(t) for t in token_ids]
-                pt = fields.get("prompt_tokens")
-                counted = whole_number(pt) if pt is not None else None
                 output_tokens = whole_number(ot)
                 if from_text:
                     hashes, prompt_tokens = scaled_chain_hashes(token_ids, text_scale, block_size,
@@ -235,31 +285,32 @@ def _read_rows(
             except RECORD_ERRORS:
                 stats.skip("invalid_record")
                 continue
-            if output_tokens < 0 or (counted is not None and counted < 0):
+            if output_tokens < 0:
                 stats.skip("invalid_record")
                 continue
-            if prompt_tokens == 0 or not token_ids or counted == 0:
+            if prompt_tokens == 0 or not token_ids:
                 stats.skip("empty_prompt")
                 continue
+            # A count that cannot be used is no count. It never costs the record.
+            given_count = fields.get("prompt_tokens")
+            counted = usable_count(given_count)
             facts = {"text": from_text, "limit": from_limit,
                      "counted": counted if from_text else None,
                      "stand_in": len(token_ids) if from_text else 0,
-                     "differs": not from_text and counted is not None
-                     and counted != prompt_tokens}
+                     "differs": not from_text and given_count is not None
+                     and counted != prompt_tokens,
+                     "used": fields.get("used") or {}}
             rows.append((ts, request_id, automatic, hashes, prompt_tokens, output_tokens,
                          session_id, facts))
     return rows, stats
 
 
-def _text_totals(rows: list[tuple]) -> dict[str, int]:
-    """For the records whose prompt came as text: how many, and the two token totals."""
+def _text_facts(rows: list[tuple]) -> tuple[list[dict], list[float]]:
+    """The facts of the records whose prompt came as text, and each one's own ratio of the
+    log's token count to its stand-in tokens, where the log gave a count."""
     text = [row[7] for row in rows if row[7]["text"]]
-    counted = [f for f in text if f["counted"] is not None]
-    return {"requests": len(text), "with_count": len(counted),
-            "counted_tokens": sum(f["counted"] for f in counted),
-            "stand_in_tokens": sum(f["stand_in"] for f in counted)}
-
-
+    ratios = [f["counted"] / f["stand_in"] for f in text if f["counted"] and f["stand_in"]]
+    return text, ratios
 
 
 def stream_jsonl(
@@ -278,33 +329,40 @@ def stream_jsonl(
 
     A prompt given as token ids is taken as it is. A prompt given as text is cut into stand-in
     tokens. When the log also has the engine's token counts for such prompts, the file is read a
-    second time, with each stand-in token counted as the factor that makes the totals equal.
+    second time, with each stand-in token counted as the log's typical ratio of a count to its
+    stand-in tokens. The median is used, so that one wrong count does not move every prompt.
 
     Raises:
-        ValueError: a timestamp is too large to be seconds. Read as seconds, a log in milliseconds
-            would be replayed a thousand times slower, so it is refused.
+        ValueError: the timestamps are too large to be seconds. Read as seconds, a log in
+            milliseconds would be replayed a thousand times slower, so it is refused.
     """
     stats = stats if stats is not None else TraceStats()
     rows, found = _read_rows(path, mapper, block_size, salt, 1.0)
-    text, scale = _text_totals(rows), 1.0
-    if text["counted_tokens"] and text["stand_in_tokens"]:
-        ratio = text["counted_tokens"] / text["stand_in_tokens"]
-        if abs(ratio - 1.0) > TEXT_SCALE_TOLERANCE:
-            scale = min(max(ratio, TEXT_SCALE_RANGE[0]), TEXT_SCALE_RANGE[1])
-            rows, found = _read_rows(path, mapper, block_size, salt, scale)
+    _, ratios = _text_facts(rows)
+    typical = statistics.median(ratios) if ratios else 1.0
+    scale = 1.0
+    if abs(typical - 1.0) > TEXT_SCALE_TOLERANCE:
+        scale = min(max(typical, TEXT_SCALE_RANGE[0]), TEXT_SCALE_RANGE[1])
+        rows, found = _read_rows(path, mapper, block_size, salt, scale)
 
     if rows:
+        stray = set(stray_times([row[0] for row in rows]))
+        if stray:
+            rows = [row for k, row in enumerate(rows) if k not in stray]
+            for _ in stray:
+                found.skip("timestamp_far_from_the_rest")
+    if rows:
+        if max(row[0] for row in rows) >= EPOCH_FROM:
+            kept = [row for row in rows if row[0] >= NOT_AN_EPOCH_TIME]
+            for _ in range(len(rows) - len(kept)):
+                found.skip("timestamp_far_from_the_rest")
+            rows = kept
         largest = max((row[0] for row in rows), key=abs)
         if abs(largest) >= LARGEST_SECONDS:
             raise ValueError(
                 f"a timestamp of {largest:,.0f} is too large to be seconds. This format takes "
                 "seconds, since the epoch or from any start. If the log has milliseconds, divide "
                 "them by 1,000 first")
-        if largest >= EPOCH_FROM:
-            kept = [row for row in rows if row[0] >= NOT_AN_EPOCH_TIME]
-            for _ in range(len(rows) - len(kept)):
-                found.skip("timestamp_far_before_the_rest")
-            rows = kept
 
     stats.skipped_lines += found.skipped_lines
     for reason, n in found.skip_reasons.items():
@@ -315,15 +373,26 @@ def stream_jsonl(
         n = sum(1 for row in rows if row[7][key])
         if n:
             stats.assumed[kind] = stats.assumed.get(kind, 0) + n
-    text = _text_totals(rows)
-    if text["requests"]:
+    text, ratios = _text_facts(rows)
+    if text:
+        counted = [f for f in text if f["counted"] is not None]
         stats.prompt_text = {
-            "requests": text["requests"],
-            "requests_with_a_token_count": text["with_count"],
+            "requests": len(text),
+            "requests_with_a_token_count": len(counted),
             "tokens_per_stand_in_token": round(scale, 4),
-            "log_prompt_tokens": text["counted_tokens"],
-            "stand_in_tokens": text["stand_in_tokens"],
+            "typical_count_per_stand_in_token": round(typical, 4),
+            "requests_with_a_count_far_from_it": sum(not scale / 2 <= r <= scale * 2
+                                                     for r in ratios),
+            "log_prompt_tokens": sum(f["counted"] for f in counted),
+            "stand_in_tokens": sum(f["stand_in"] for f in counted),
         }
+    names: dict[str, dict[str, int]] = {}
+    for row in rows:
+        for part, name in row[7]["used"].items():
+            names.setdefault(part, {})
+            names[part][name] = names[part].get(name, 0) + 1
+    for part, by_name in names.items():
+        stats.fields_read[part] = sorted(by_name, key=lambda name: (-by_name[name], name))
 
     # Elapsed time from the earliest request: absolute epochs differ between logs and are not
     # comparable. The sort is stable, so equal times keep the file's order.
