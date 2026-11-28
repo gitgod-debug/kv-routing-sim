@@ -1057,3 +1057,17 @@ def test_a_profile_is_named_and_what_calibrate_assumed_is_repeated(tmp_path, tra
         mine.write_text(json.dumps({**raw, **dict.fromkeys(names, 0.0)}))
         with pytest.raises(ConfigError, match="are all 0, so .* would take no time"):
             replay(trace, _options(profile=str(mine), **FAST))
+
+
+def test_a_profile_marked_calibrated_above_its_own_limit_is_refused(tmp_path, trace):
+    from kv_routing_sim import data
+
+    raw = json.loads(data.profiles()[PROFILE].read_text(encoding="utf-8"))
+    raw["_source"] = {**(raw.get("_source") or {}), "max_error": 0.05}
+    mine = tmp_path / "mine.json"
+    mine.write_text(json.dumps({**raw, "calibration_error": 0.9}))
+    with pytest.raises(ConfigError, match="calibrated is true, and its calibration_error of 0.9 "
+                                          "is above the 0.05 it was checked against"):
+        replay(trace, _options(profile=str(mine), **FAST))
+    mine.write_text(json.dumps({**raw, "calibration_error": 0.01}))
+    assert replay(trace, _options(profile=str(mine), **FAST)).calibrated

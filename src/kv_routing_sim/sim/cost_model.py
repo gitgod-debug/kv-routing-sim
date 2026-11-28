@@ -191,6 +191,17 @@ def _profile_from_json(text: str, where: str) -> CostProfile:
     # "false" in quotes is a string, and a string would count as true.
     if not isinstance(profile.calibrated, bool):
         raise TypeError(f"{where}: calibrated must be true or false, got {profile.calibrated!r}")
+    # `kvsim calibrate` writes the limit it checked against. A profile that says calibrated with
+    # an error above that limit was changed after it was written.
+    source = raw.get("_source")
+    limit = source.get("max_error") if isinstance(source, dict) else None
+    error = profile.calibration_error
+    if (profile.calibrated and isinstance(limit, (int, float)) and not isinstance(limit, bool)
+            and isinstance(error, (int, float)) and not isinstance(error, bool)
+            and error > limit):
+        raise ValueError(f"{where}: calibrated is true, and its calibration_error of {error:g} "
+                         f"is above the {limit:g} it was checked against. A profile is "
+                         "calibrated by `kvsim calibrate`, not by hand")
     return profile
 
 

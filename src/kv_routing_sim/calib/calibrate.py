@@ -60,9 +60,10 @@ COALESCED_GAP = 0.1
 """A gap between two tokens is "none" when it is under this share of the request's mean gap."""
 COALESCED_SHARE = 0.3
 """More than this share of such gaps in a typical request: the stream arrives in bursts."""
-PREFILL_FIT_FLOOR = 0.8
+PREFILL_FIT_FLOOR = 0.5
 """The least R² of the prefill fit. On the T4 runs stored in this repository it was 0.96 to
-0.999. One request that is seconds slower than the rest brings it near 0."""
+0.999, and against a mock engine with timings of a few milliseconds it stays above 0.7. One
+request that is seconds slower than the rest brings it near 0, and that is what this is for."""
 
 
 class CalibrationError(RuntimeError):
@@ -999,8 +1000,15 @@ def calibrate(engine: Engine, *, model: str | None = None, gpu: str | None = Non
     if counted > sent and not preempted:
         raise CalibrationError(
             f"the engine counted {counted:,.0f} prompt tokens during the timing, and this "
-            f"command sent {sent:,}. Something else is sending requests to it, so the timings "
-            "are not of this engine alone. Calibrate an idle engine.")
+            f"command sent {sent:,}. Something else is sending requests to it, or its /metrics "
+            "is not its own count of this moment, so the timings are not known to be of this "
+            "engine alone. Calibrate an idle engine, reached directly.")
+    if counted <= 0 < sent:
+        raise CalibrationError(
+            "the engine's prefix-cache query counter did not move during the timing, though "
+            f"this command sent {sent:,} prompt tokens. Prefix caching is off on it, or its "
+            "/metrics is not this engine's own. Start it with --enable-prefix-caching, and "
+            "reach it directly.")
     if counted < sent:
         raise CalibrationError(
             f"the engine counted {counted:,.0f} prompt tokens during the timing, and this "

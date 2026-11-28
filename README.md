@@ -327,8 +327,8 @@ the file is written whole or not at all. Sessions 5,899 apart no longer share to
 stored result used a trace that large). `kvsim crossover` hashes its traffic in the
 profile's block size, checks every sharing ratio before it simulates any, takes a load weight
 in a policy's name, and says when a fleet only queues. It warns when its prompts are longer
-than the profile was timed on, and its default loads are lower, so that a default run stays
-within what four replicas hold. The report can be printed where the output is not UTF-8, as on
+than the profile was timed on. Its default loads are lower: four replicas of the default
+profile hold them. The report can be printed where the output is not UTF-8, as on
 Windows through a pipe. `--block-size` can be left out: a trace is hashed in the profile's
 block size, and another size is refused. Ctrl-C and a closed output pipe end every command in
 one line. A replay that runs for more than ten seconds says on stderr how far it is. `--out`
@@ -754,7 +754,7 @@ Other names are read too: `arrival_time` or `created` for the time, `input` or `
 the prompt, `completion_tokens` for the answer's length, `conversation_id` for the session. The
 report's second line names the fields it read. `text` and `token_ids` are never read as the
 prompt, because in the engine's own responses they hold the answer. `user_id` is read as the
-session when nothing else names one, and the report then says that it keeps a user's requests
+session when no other field names one, and the report then says that it keeps a user's requests
 together, not a conversation's. A `model` field is read too: a log that names several models
 keeps their prompts apart in the cache, and the report says so. If they are separate models,
 split the log, because each has a fleet of its own.
