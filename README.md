@@ -262,6 +262,12 @@ cache stops the run. The command no longer replaces a calibrated profile with on
 its check, and it exits with code 3 in that case, not 1. Several options that ended in a
 traceback now end in one line.
 
+**The load weight of balanced prefix-affinity.** The tables of this page use a load weight of
+16, the weight the registered tests chose, and the command could only run its own weight, 1. The
+weight now follows the policy's name: `--policies radix-affinity-balanced@16`. With it, the
+command gives the grid's own counts for the cell of the session cost table. The runner page
+offers it as a policy of its own.
+
 **Smaller things.** `kvsim --version`. `smetric-local` uses the run's first-token target as its
 deadline, where it always used 2 s. `kvsim generate` writes a trace as it makes it, so a long
 trace no longer needs gigabytes of memory, and sessions 5,899 apart no longer share token ids (no
@@ -280,8 +286,6 @@ that derives those results again.
   bit, which random arrival times do not give.
 - The AgentX reader gives sessions their start times by their position in the file. The same
   sessions in another order give a slightly different hit rate.
-- `kvsim replay` runs balanced prefix-affinity with a load weight of 1. The registered tests
-  chose 16. The command has no option for the weight yet.
 
 </details>
 
@@ -592,7 +596,8 @@ policies, and recommends a policy and a replica count, with a cost.
    the real engine.
 3. **Nine routing policies.** Seven are standard: `round-robin`, `least-loaded`,
    `power-of-two`, `consistent-hash-prefix`, `radix-affinity` (pure prefix-affinity),
-   `radix-affinity-balanced` (prefix-affinity with a load term, as production routers do it) and
+   `radix-affinity-balanced` (prefix-affinity with a load term, as production routers do it; its
+   load weight is 1, and `radix-affinity-balanced@16` runs the weight the tables here use) and
    `session-sticky`. Two are ports of published policies, and you must ask for them by name:
    `lmetric` (LMetric, OSDI '26: new prefill tokens × batch size, with no weight to tune) and
    `smetric-local` (SMetric's session rule, arXiv 2607.08565, without its global cache tier; its

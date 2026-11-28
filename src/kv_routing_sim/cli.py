@@ -358,7 +358,9 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("trace", help="the log or trace file to replay (.gz is read too)")
     r.add_argument("--policies", default="all",
                    help="comma-separated names, or 'all' for the seven standard policies; the two "
-                        "ported published ones are asked for by name: lmetric, smetric-local")
+                        "ported published ones are asked for by name: lmetric, smetric-local. "
+                        "radix-affinity-balanced@16 runs that policy with a load weight of 16 "
+                        "(its own is 1)")
     r.add_argument("--replicas", default="1-8",
                    help="replica counts to try: a range such as 1-8, or a list such as 1,2,4")
     r.add_argument("--seeds", type=int, default=5,

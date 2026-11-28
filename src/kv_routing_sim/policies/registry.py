@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import math
 
 from .base import RoutingPolicy
 from .consistent_hash_prefix import ConsistentHashPrefix
@@ -79,23 +80,56 @@ def build(name: str, n_replicas: int, **kwargs: object) -> RoutingPolicy:
     return cls(n_replicas, **kwargs)
 
 
+WEIGHTED = RadixAffinityBalanced.name
+"""The policy whose load weight can be written after its name: `radix-affinity-balanced@16`."""
+
+
+def split(label: str) -> tuple[str, dict[str, float]]:
+    """Return a policy's name and the options that its label carries.
+
+    `radix-affinity-balanced@16` is that policy with a load weight of 16: one queued request
+    counts as 16 blocks of matched prefix. Every other label is a plain name with no options.
+
+    Raises:
+        ValueError: a weight on a policy that has none, or one that is not a number above 0.
+    """
+    name, at, weight = label.partition("@")
+    if not at:
+        return label, {}
+    if name != WEIGHTED:
+        raise ValueError(f"only {WEIGHTED} takes a load weight after @, got {label!r}")
+    try:
+        value = float(weight)
+    except ValueError:
+        value = float("nan")
+    if not (math.isfinite(value) and 0 < value <= 1e6):
+        raise ValueError(f"the load weight in {label!r} must be a number above 0, as in "
+                         f"{WEIGHTED}@16")
+    return name, {"load_penalty": value}
+
+
 def resolve(names: str | list[str]) -> list[str]:
-    """Turn `all` or a comma-separated list into validated policy names.
+    """Turn `all` or a comma-separated list into validated policy labels.
 
     `all` stands for the seven standard policies and can be given with others, as in
     `all,lmetric`. Names are read without regard to case, and a name given twice counts once.
+    `radix-affinity-balanced@16` is kept as a label of its own (see `split`), written with the
+    weight in its shortest form.
     """
     if isinstance(names, str):
         names = names.split(",")
     out: list[str] = []
     for given in names:
-        name = given.strip().lower()
-        if not name:
+        label = given.strip().lower()
+        if not label:
             continue
+        name, options = split(label)
         if name != "all" and name not in REGISTRY:
             raise ValueError(f"unknown policy {given.strip()!r}. Available: "
                              f"{', '.join(REGISTRY)}, or all for the first {len(ALL)}")
-        for known in (ALL if name == "all" else (name,)):
+        if options:
+            label = f"{name}@{options['load_penalty']:g}"
+        for known in (ALL if name == "all" else (label,)):
             if known not in out:
                 out.append(known)
     return out

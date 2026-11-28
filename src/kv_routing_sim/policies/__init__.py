@@ -6,6 +6,7 @@ published policies `lmetric` and `smetric-local` are requested by name.
 """
 
 from .base import FleetState, RoutingPolicy
-from .registry import ALL, BASELINE, REGISTRY, build, resolve
+from .registry import ALL, BASELINE, REGISTRY, build, resolve, split
 
-__all__ = ["ALL", "BASELINE", "REGISTRY", "FleetState", "RoutingPolicy", "build", "resolve"]
+__all__ = ["ALL", "BASELINE", "REGISTRY", "FleetState", "RoutingPolicy", "build", "resolve",
+           "split"]

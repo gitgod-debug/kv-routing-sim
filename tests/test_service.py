@@ -607,3 +607,58 @@ def test_a_target_or_a_price_without_a_cost_model_is_refused(trace):
             replay(trace, _options(cost_model=None, **option, **FAST))
     bare = replay(trace, _options(cost_model=None, **FAST))
     assert bare.slo is None and bare.targets is None
+
+
+def test_the_command_can_run_the_load_weight_that_the_registered_tests_chose(tmp_path):
+    """The README's tables report balanced prefix-affinity with a load weight of 16, and the
+    command could only run a weight of 1. With the weight in the policy's name, the command
+    gives the stored grid's own counts for the headline cell: 10 T4s, and 5 for session-sticky."""
+    import pathlib
+
+    import yaml
+
+    repo = pathlib.Path(__file__).resolve().parents[1]
+    p5 = yaml.safe_load((repo / "configs" / "phase5_crossover.yaml").read_text(encoding="utf-8"))
+    stored = json.loads((repo / "artifacts" / "results" / "h2b_c2" / "h2b_c2.json").read_text())
+    want = stored["required_replicas"]["1"]["2"]
+    assert (want["session-sticky"], want["radix-affinity-balanced@16"]) == (5, 10)
+    spec = {**p5["session_shape"], "prefix_sharing_ratio": p5["h2b"]["sharing"],
+            "n_shared_prefixes": 1, "prefix_zipf_s": p5["h2b"]["prefix_zipf_s"]}
+    path = tmp_path / "cell.jsonl"
+    AgenticWorkload(**spec, arrival_rate=2.0).write_jsonl(str(path))
+    report = replay(path, _options(
+        policies="session-sticky, Radix-Affinity-Balanced@16.0", replicas="4,5,9,10", seeds=3,
+        tpot_slo_ms=0, edge_check=False, spread=False))
+    fewest = {}
+    for point in report.points:
+        if point["meets_slo"]:
+            fewest.setdefault(point["policy"], point["n_replicas"])
+    assert fewest == {"session-sticky": 5, "radix-affinity-balanced@16": 10}
+    assert report.recommendation["recommended"]["policy"] == "session-sticky"
+    # The weight changes the policy: with its own weight of 1 it does not hold on 10.
+    plain = replay(path, _options(policies="radix-affinity-balanced", replicas="10", seeds=3,
+                                  tpot_slo_ms=0, edge_check=False, spread=False))
+    assert plain.points[0]["meets_slo"] is False
+    assert plain.points[0]["hit_rate"] != next(
+        p["hit_rate"] for p in report.points
+        if (p["policy"], p["n_replicas"]) == ("radix-affinity-balanced@16", 10))
+
+
+def test_a_weighted_policy_goes_through_the_spread_and_the_edge_check_under_its_label(trace):
+    import pathlib
+
+    c4 = (pathlib.Path(__file__).resolve().parents[1] / "artifacts" / "results" / "c4_kaggle_t4"
+          / "calibrated_profile_seed0.json")
+    report = replay(trace, _options(policies="radix-affinity-balanced@16", replicas="1-3",
+                                    seeds=1, profile=str(c4), tpot_slo_ms=0))
+    assert {p["policy"] for p in report.points} == {"radix-affinity-balanced@16"}
+    assert list(report.replica_spread["replicas"]) == ["radix-affinity-balanced@16"]
+    assert report.edge is None or report.edge["policy"] == "radix-affinity-balanced@16"
+    page = browser.run({"traffic": {"source": "generate", "sessions": 12, "turns": 2,
+                                    "rate": 1, "sharing": 0.6, "seed": 0},
+                        "profile": {"source": "shipped"}, "replicas": "1-2", "seeds": 1,
+                        "policies": "session-sticky,radix-affinity-balanced@16",
+                        "tpot_slo_ms": 100, "edge_check": False, "spread": False},
+                       work_dir=pathlib.Path(str(trace)).parent / "page_weight")
+    assert "error" not in page
+    assert "--policies session-sticky,radix-affinity-balanced@16" in page["command"]

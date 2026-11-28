@@ -2,8 +2,9 @@
 (function () {
   "use strict";
 
-  // Labels follow the README and the explorer. The balanced policy runs with the package's default
-  // weight, DEFAULT_LOAD_PENALTY in policies/radix_affinity_balanced.py, which is 1.
+  // Labels follow the README and the explorer. The balanced policy of the standard set runs with
+  // the package's own weight, 1. The weight the registered tests chose, 16, is a policy of its own
+  // here, as it is on the command line: radix-affinity-balanced@16.
   const POLICIES = [
     { name: "round-robin", label: "round-robin", standard: true },
     { name: "least-loaded", label: "least-loaded", standard: true },
@@ -12,6 +13,8 @@
     { name: "radix-affinity", label: "pure prefix-affinity", standard: true },
     { name: "radix-affinity-balanced", label: "prefix-affinity, load weight 1", standard: true },
     { name: "session-sticky", label: "session-sticky", standard: true },
+    { name: "radix-affinity-balanced@16", label: "balanced prefix-affinity (load weight 16)",
+      standard: false },
     { name: "lmetric", label: "LMetric, ported", standard: false },
     { name: "smetric-local", label: "SMetric's session rule, ported", standard: false },
   ];

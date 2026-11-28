@@ -136,3 +136,20 @@ def test_all_can_be_given_with_other_policies_and_names_ignore_case():
         "unknown policy 'round_robin'. Available: round-robin, least-loaded, power-of-two, "
         "consistent-hash-prefix, radix-affinity, radix-affinity-balanced, session-sticky, "
         "lmetric, smetric-local, or all for the first 7")
+
+
+def test_a_load_weight_can_follow_the_balanced_policys_name():
+    assert policies.split("radix-affinity-balanced@16") == ("radix-affinity-balanced",
+                                                            {"load_penalty": 16.0})
+    assert policies.split("session-sticky") == ("session-sticky", {})
+    # The label is kept in one form, so the same weight written two ways is one policy.
+    assert policies.resolve("radix-affinity-balanced@16.0,RADIX-AFFINITY-BALANCED@16") == [
+        "radix-affinity-balanced@16"]
+    assert policies.resolve("all,radix-affinity-balanced@0.5")[-1] == "radix-affinity-balanced@0.5"
+    for bad, message in (("session-sticky@2", "only radix-affinity-balanced takes a load weight"),
+                         ("radix-affinity-balanced@", "must be a number above 0"),
+                         ("radix-affinity-balanced@0", "must be a number above 0"),
+                         ("radix-affinity-balanced@nan", "must be a number above 0"),
+                         ("radix-affinity-balanced@1e9", "must be a number above 0")):
+        with pytest.raises(ValueError, match=message):
+            policies.resolve(bad)

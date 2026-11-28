@@ -85,8 +85,9 @@
         <legend>Routing policies</legend>
         <div id="policies" class="policy-list"></div>
         <p class="hint">The explorer's balanced prefix-affinity uses a load weight of 16, the weight the
-          registered tests chose. This page and <code>kvsim replay</code> run the package's default
-          weight, 1. They have no option to change it.</p>
+          registered tests chose. Here it is a policy of its own, not ticked at the start. The
+          standard set runs the package's own weight, 1. On the command line the weight follows
+          the name: <code>radix-affinity-balanced@16</code>.</p>
       </fieldset>
       <label class="check"><input type="checkbox" id="edge" checked> Check the margin to saturation
         (one extra run per seed)</label>

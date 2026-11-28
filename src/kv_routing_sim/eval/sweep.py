@@ -7,8 +7,10 @@ between policies can be as small as the variation between seeds.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from typing import Any
 
+from ..policies import split
 from ..sim.cost_model import UNCALIBRATED_DEFAULT, CostProfile
 from ..sim.engine import run
 from ..sim.metrics import RunResult
@@ -36,6 +38,8 @@ def sweep(
     """Run every (policy, replica count, seed) combination.
 
     Args:
+        policies: Policy names. `radix-affinity-balanced@16` is that policy with a load weight of
+            16, and its points carry that label.
         policy_kwargs: Options for a policy, by its name, such as
             {"smetric-local": {"ttft_slo_s": 0.5}}.
 
@@ -45,16 +49,19 @@ def sweep(
     results: list[RunResult] = []
     points: list[Point] = []
     options = policy_kwargs or {}
-    for policy in policies:
+    for label in policies:
+        policy, own = split(label)
+        kwargs = {**own, **(options.get(policy) or {})} or None
         for n in replica_counts:
             cell = []
             for seed in seeds:
                 cell.append(run(trace, policy=policy, n_replicas=n, seed=seed, profile=profile,
-                                trace_info=trace_info, policy_kwargs=options.get(policy)))
+                                trace_info=trace_info, policy_kwargs=kwargs))
                 if on_run is not None:
                     on_run()
             results.extend(cell)
-            points.append(average_points([to_point(r, cost) for r in cell]))
+            point = average_points([to_point(r, cost) for r in cell])
+            points.append(point if label == policy else replace(point, policy=label))
     return points, results
 
 
