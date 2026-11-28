@@ -1,0 +1,85 @@
+# Three questions about the headline cell, registered on 28 November 2026 before any run.
+#
+# The session cost table at the top of the README is one cell of the grid: one shared prompt, 2
+# sessions a second, calibration A, p95 time to first token at most 2,000 ms. Its GPU counts are
+# session-sticky 5, round-robin 7, least-loaded 10 and balanced prefix-affinity 10. A reader who
+# looks closely asks three things that no stored result answers:
+#
+#   D1  The trace is 200 sessions (800 requests), with no warm-up cut. Its p95 is the 40th-slowest
+#       request. Do the counts hold on a trace ten times as long, with a warm-up cut?
+#   D2  Every test uses 2,000 ms, and one cold prompt of 1,700 tokens takes about 1.6 s. Is the
+#       answer an artefact of that one target? What do 1,000 ms and 4,000 ms give?
+#   D3  Why does least-loaded need more GPUs than round-robin?
+#
+# `scripts/run_headline_checks.py` is the procedure. It reads everything from this file and from
+# the configs named here, and it chooses nothing after seeing a result.
+#
+# What was known when the predictions below were written: the four counts above and the hit
+# rates of the session cost table (round-robin 82.5% on 7 GPUs, least-loaded 81.2% on 10). No run
+# of the long trace had been made, the stored grid had not been read at this cell for another
+# target, and no run had recorded which replica served a request.
+#
+# After the predictions were written and before this file was committed, the script was tried
+# once on another cell, to test its code: 4 prompts, 0.5 sessions a second, a long trace of 400
+# sessions, 2 seeds for D3. There every policy needs 2 GPUs at 2,000 ms, and least-loaded returned
+# to the replica of the turn before less often than round-robin at 5 of the 8 replica counts. The
+# predictions were not changed.
+
+schema_version: 1
+grid_config: configs/h2b_c2.yaml      # the profile, the cache model, the load weight, and through
+                                      # it configs/phase5_crossover.yaml: session shape and prompts
+cell: {prompts: 1, load: 2}           # one shared prompt, 2 sessions a second
+replicas: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+seeds: [0, 1, 2]                      # router seeds, as in the grid
+policies: [session-sticky, round-robin, least-loaded, radix-affinity-balanced@16]
+target_ms: 2000
+# A policy's count is the fewest replicas on which every seed's p95 time to first token is within
+# the target, and 17 if none of 1 to 16 is. This is the grid's rule.
+
+# D1. The same traffic, ten times as long.
+d1:
+  sessions: 2000                      # the grid has 200. Everything else about the traffic is the same
+  warmup_requests: 800                # the first tenth of the completions is left out of the latencies
+  # Each cell is run twice on the long trace: with every request measured, and with the warm-up
+  # left out. The short trace is run too, and must give the stored counts, or the run stops.
+  #
+  # Predictions, on the long trace with the warm-up left out:
+  #   (a) session-sticky needs fewer GPUs than each of the other three policies;
+  #   (b) session-sticky needs 4, 5 or 6 GPUs, and round-robin 6, 7 or 8;
+  #   (c) least-loaded and balanced prefix-affinity each need more GPUs than round-robin.
+  # D1 holds only if all three hold. Reported and not tested: the same counts without the
+  # warm-up cut, and the hit rates.
+  prediction: holds
+
+# D2. Other targets, from the runs of D1. No new run.
+d2:
+  targets_ms: [1000, 4000]
+  # Predictions:
+  #   (a) at 1,000 ms and at 4,000 ms, on the short trace and on the long one with the warm-up
+  #       left out, no policy needs fewer GPUs than session-sticky. A target that no policy holds
+  #       on 16 GPUs is reported as not testable, and does not count against (a);
+  #   (b) on the short trace, from 2,000 ms to 4,000 ms no policy's count falls by more than 2.
+  # D2 holds only if both hold. Reported and not tested: every count at every target, and whether
+  # the order of the four policies is the same at each target.
+  prediction: holds
+
+# D3. Least-loaded against round-robin, on the short trace.
+d3:
+  policies: [round-robin, least-loaded]
+  replicas: [5, 6, 7, 8, 9, 10, 11, 12]
+  seeds: 20                           # router seeds 0 to 19
+  # The explanation under test: the replay is open-loop, so a follow-up arrives 6 s after the turn
+  # before it, whether or not that turn has finished. When it has not, the replica that holds the
+  # session's history has one more request outstanding than the others, and least-loaded sends the
+  # follow-up elsewhere. Round-robin does not look at load, so it lands there by chance.
+  #
+  # Predictions, as means over the 20 seeds, at each of 7, 8, 9 and 10 replicas:
+  #   (a) least-loaded sends a smaller share of follow-up requests to the replica that served the
+  #       session's turn before it than round-robin does;
+  #   (b) least-loaded computes more prompt tokens per request (prompt tokens minus cached tokens)
+  #       than round-robin does.
+  # And at 7 replicas:
+  #   (c) round-robin holds the 2,000 ms target on more of the 20 seeds than least-loaded does.
+  # D3 holds only if all three hold. Reported and not tested: the same numbers at 5, 6, 11 and 12
+  # replicas, and the p95 time to first token of both policies at every count.
+  prediction: holds
