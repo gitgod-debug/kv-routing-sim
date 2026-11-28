@@ -379,7 +379,7 @@ def _nothing_usable(path: str | Path, trace_format: str, stats: TraceStats) -> s
     others = ", ".join(name for name in sorted(adapters.REGISTRY) if name != trace_format)
     return (f"no usable requests in {str(path)!r}: all {stats.skipped_lines:,} record(s) were "
             f"skipped ({reasons}). It was read as a {trace_format} log. If it is another kind, "
-            f"choose it with --format-in ({others}).")
+            f"choose that format: {others} (`--format-in` on the command line).")
 
 
 def traffic_summary(trace: list[NormalizedRequest]) -> dict[str, Any]:

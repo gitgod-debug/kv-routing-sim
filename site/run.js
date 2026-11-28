@@ -39,7 +39,7 @@
     $("cancel").addEventListener("click", cancel);
     $("copy-command").addEventListener("click", copyCommand);
     $("download-json").addEventListener("click", () =>
-      download("kvsim-report.json", JSON.stringify(lastResult.report, null, 2), "application/json"));
+      download("kvsim-report.json", lastResult.report_json, "application/json"));
     $("download-md").addEventListener("click", () =>
       download("kvsim-report.md", lastResult.markdown, "text/markdown"));
     syncChoices();

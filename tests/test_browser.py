@@ -30,6 +30,8 @@ def test_the_command_the_page_shows_reproduces_its_report(tmp_path, monkeypatch,
     assert main(shlex.split(generate)[1:]) == 0
     assert main([*shlex.split(replay)[1:], "--format", "json", "--out", "cli.json"]) == 0
     capsys.readouterr()
+    # The file the page offers for download is the file the command writes.
+    assert (tmp_path / "cli.json").read_text() == result["report_json"] + "\n"
     written = json.loads((tmp_path / "cli.json").read_text())
     # The command's JSON is the page's report, with the notes and the version beside it.
     assert written.pop("notes") == result["notes"]

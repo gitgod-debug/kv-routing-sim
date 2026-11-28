@@ -13,7 +13,7 @@ import shlex
 from pathlib import Path
 from typing import Any
 
-from .report import recommendation_notes, render_markdown, to_json
+from .report import json_report, recommendation_notes, render_markdown, to_json
 from .service import ConfigError, ProgressCallback, ReplayOptions, replay
 from .traces.generator import AgenticWorkload
 
@@ -32,10 +32,11 @@ def run(
     """Run one replay described by the page's settings.
 
     Returns:
-        On success, {"report", "markdown", "notes", "generated", "command"}: the report as
-        `kvsim replay --format json` writes it, its Markdown rendering, the sentences that
-        qualify the recommendation, a summary of generated traffic (None for a file), and the
-        `kvsim` commands that reproduce the run. For invalid settings, {"error": message}.
+        On success, {"report", "report_json", "markdown", "notes", "generated", "command"}: the
+        report, the text that `kvsim replay --format json` writes for it (the report with its
+        notes and the version), its Markdown rendering, the sentences that qualify the
+        recommendation, a summary of generated traffic (None for a file), and the `kvsim`
+        commands that reproduce the run. For invalid settings, {"error": message}.
     """
     try:
         # The page always sends objects. Anything else gets the promised error, not a traceback.
@@ -53,6 +54,7 @@ def run(
     payload = report.as_dict()
     return {
         "report": payload,
+        "report_json": json_report(payload),
         "markdown": render_markdown(payload),
         "notes": [{"text": n.text, "warning": n.warning} for n in recommendation_notes(payload)],
         "generated": generated,

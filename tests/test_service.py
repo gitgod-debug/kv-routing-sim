@@ -566,8 +566,8 @@ def test_a_file_with_nothing_usable_says_why_in_words(tmp_path):
         replay(path, _options())
     assert str(caught.value) == (
         f"no usable requests in {str(path)!r}: all 2 record(s) were skipped (2 "
-        "json_decode_error). It was read as a vllm-jsonl log. If it is another kind, choose it "
-        "with --format-in (agentx, bailian, mooncake, openai-log).")
+        "json_decode_error). It was read as a vllm-jsonl log. If it is another kind, choose that "
+        "format: agentx, bailian, mooncake, openai-log (`--format-in` on the command line).")
     path.write_text("\n\n")
     with pytest.raises(ConfigError, match="the file has no records"):
         replay(path, _options())
