@@ -637,6 +637,7 @@ For the newest code on GitHub instead of the last release, install with
 `pip install git+https://github.com/gitgod-debug/kv-routing-sim`.
 
 Set your own target and GPU price with `--ttft-slo-ms`, `--tpot-slo-ms` and `--gpu-price-usd`.
+They change the cost model's values, so they need `--cost-model`.
 
 <details>
 <summary><b>What your own log needs, your own cost model, the two-part target, calibration on your GPU, and how firm an answer is</b></summary>
