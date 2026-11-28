@@ -279,7 +279,7 @@ the engine itself reports, and when a request of the decode stage fails. A plan 
 a fit is refused before any timing, not after it. An engine that does not report cached tokens
 for each request must match the total exactly. The command no longer replaces a calibrated
 profile with one that failed its check, and it exits with code 3 in that case, not 1. It takes
-an API key.
+an API key. Ctrl-C ends a run at once, also when the engine has stopped answering.
 
 **The load weight of balanced prefix-affinity.** The tables of this page use a load weight of
 16, the weight the registered tests chose, and the command could only run its own weight, 1. The
