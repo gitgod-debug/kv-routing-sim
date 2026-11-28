@@ -1,6 +1,6 @@
 """Rank agreement between two orderings, as Kendall's tau-b.
 
-It is written out rather than imported so that the core install needs no scipy (ADR-009). Tau-b, not
+It is written out rather than imported so that the core install needs no scipy. Tau-b, not
 tau-a, because policy rankings are full of ties (several policies often need the same number of
 replicas), and tau-b removes ties from the denominator instead of counting them as disagreement.
 """

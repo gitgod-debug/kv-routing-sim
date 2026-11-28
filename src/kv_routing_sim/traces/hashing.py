@@ -54,7 +54,7 @@ def approx_token_ids(text: str, chars_per_token: float = 4.0) -> list[int]:
     Real tokenizers do not split on whitespace, so block boundaries will not line up with the
     engine's: shared prefixes are still detected, but the number of shared blocks can be off by one
     at each boundary, which biases the hit rate. Use it only when a trace has no token ids. A real
-    tokenizer would pull `transformers` into the core install (ADR-009).
+    tokenizer would pull `transformers` into the core install.
     """
     words = text.split()
     ids: list[int] = []
@@ -63,6 +63,47 @@ def approx_token_ids(text: str, chars_per_token: float = 4.0) -> list[int]:
         base = _h64(w.encode("utf-8"))
         ids.extend((base + i) % (2**31) for i in range(n))
     return ids
+
+
+def scaled_chain_hashes(
+    token_ids: Sequence[int], scale: float, block_size: int = DEFAULT_BLOCK_SIZE, salt: int = 0
+) -> tuple[tuple[int, ...], int]:
+    """Hash-chain stand-in tokens that each count as `scale` real tokens.
+
+    A log with prompt text and the engine's own token counts says how many real tokens the text
+    had. The stand-in tokens of `approx_token_ids` are then too few or too many by one factor for
+    the whole log. Block j holds the stand-in tokens from j * block_size / scale to
+    (j + 1) * block_size / scale, so two prompts that share leading text still share leading
+    blocks, and the prompt has `scale` times as many tokens as stand-ins.
+
+    Returns:
+        The hash of each full block, and the prompt's length in real tokens.
+
+    >>> ids = list(range(64))
+    >>> scaled_chain_hashes(ids, 1.0) == (chain_hashes(ids), 64)
+    True
+    >>> hashes, tokens = scaled_chain_hashes(ids, 1.5)
+    >>> tokens, len(hashes)
+    (96, 6)
+    >>> scaled_chain_hashes(ids + [7], 1.5)[0][:5] == hashes[:5]   # shared text, shared blocks
+    True
+    """
+    if block_size <= 0:
+        raise ValueError(f"block_size must be > 0, got {block_size}")
+    if not scale > 0:
+        raise ValueError(f"scale must be > 0, got {scale}")
+    if scale == 1.0:
+        return chain_hashes(token_ids, block_size, salt), len(token_ids)
+    tokens = round(len(token_ids) * scale)
+    out: list[int] = []
+    parent = _h64(salt.to_bytes(8, "big"))
+    per_block = block_size / scale
+    for j in range(tokens // block_size):
+        block = token_ids[round(j * per_block) : round((j + 1) * per_block)]
+        body = b"".join(int(t).to_bytes(8, "big", signed=True) for t in block)
+        parent = _h64(parent.to_bytes(8, "big") + body)
+        out.append(parent)
+    return tuple(out), tokens
 
 
 def sharing_ratio(requests: Iterable[tuple[int, ...]]) -> float:

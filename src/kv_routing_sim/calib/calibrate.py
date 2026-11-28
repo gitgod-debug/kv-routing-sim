@@ -2,10 +2,14 @@
 
     kvsim calibrate --engine http://localhost:8000 --out configs/profiles/mine.json
 
-Timings measured on one GPU do not transfer to another (ADR-010), so the command measures the engine
-it is given: a vLLM V1 server with prefix caching, reached over HTTP using only the standard library
-(ADR-009). It probes the engine, fits decode and prefill timings with `calib/fit.py`, and checks the
-cache model's hit rate against the engine's prefix-cache counters.
+Timings measured on one GPU do not transfer to another, so the command measures the engine it is
+given: a vLLM V1 server with prefix caching, reached over HTTP using only the standard library. It
+probes the engine, fits decode and prefill timings with `calib/fit.py`, and checks the cache
+model's hit rate against the engine's prefix-cache counters.
+
+Every prompt is random token ids from one seed. A run draws a new seed unless it is given one, so
+that a second run does not send prompts the engine still holds in its cache: a prompt timed as
+cold must be cold.
 """
 
 from __future__ import annotations
@@ -43,10 +47,11 @@ DEFAULT_PREFILL_NEW = (64, 256, 704)
 DEFAULT_DECODE_BATCHES = (1, 2, 4, 8, 16)
 DEFAULT_DECODE_CONTEXTS = (32, 512, 1024)  # prompt lengths for the decode cells: the context term
 DECODE_SKIP_TOKENS = 8  # gaps are timed from this token on: past every prefill in the batch
+MIN_DECODE_TOKENS = DECODE_SKIP_TOKENS + 2  # one gap after the skipped tokens
 
 
 class CalibrationError(RuntimeError):
-    """A precondition failed; raised before any number is written (ADR-004)."""
+    """A precondition failed; raised before any number is written."""
 
 
 def metric(text: str, family: str, **labels: str) -> float | None:
@@ -76,7 +81,9 @@ class Engine:
     """A running vLLM server, reached over HTTP. Every call has a timeout and none retries."""
 
     def __init__(self, base: str, *, timeout_s: float = 600.0, poll_s: float = 0.5) -> None:
-        self.base = base.rstrip("/")
+        # The server's address, without the /v1 that an OpenAI client's base URL ends in:
+        # /health and /metrics are served at the root.
+        self.base = base.rstrip("/").removesuffix("/v1")
         self.timeout_s = timeout_s
         self.poll_s = poll_s  # between /metrics scrapes while waiting for the engine to settle
 
@@ -129,7 +136,8 @@ class Engine:
                         rec["usage"] = obj["usage"]
         except urllib.error.HTTPError as exc:
             rec["error"] = f"HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')[:200]}"
-        except (urllib.error.URLError, OSError, ValueError) as exc:
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
+            # HTTPException: the stream ended before the response did (IncompleteRead).
             rec["error"] = repr(exc)
         return rec
 
@@ -168,6 +176,8 @@ class EngineInfo:
     max_num_seqs: int
     max_model_len: int
     notes: list[str] = field(default_factory=list)
+    # The fields above that the engine did not report, so that a default stands in for them.
+    assumed: list[str] = field(default_factory=list)
 
 
 def _server_info(engine: Engine) -> dict[str, Any]:
@@ -254,22 +264,26 @@ def probe(engine: Engine, *, model: str | None = None, kv_blocks: int | None = N
             "size. Never estimate it from memory arithmetic.")
     notes.append(f"KV capacity: {kv_blocks:,} blocks, from {source}")
 
+    assumed: list[str] = []
     if block_size is None:
         block_size = _as_int(labels.get("block_size")) or _as_int(cache_cfg.get("block_size"))
     if block_size is None:
         block_size = 16
+        assumed.append("block_size")
         notes.append("block size not reported by the engine; assumed 16 (vLLM's default on CUDA)")
     if max_num_seqs is None:
         max_num_seqs = _as_int(sched_cfg.get("max_num_seqs"))
     if max_num_seqs is None:
         max_num_seqs = 256
+        assumed.append("max_num_seqs")
         notes.append("max_num_seqs not reported by the engine; assumed 256 — pass --max-num-seqs")
     max_len = _as_int(listed.get("max_model_len")) or _as_int(model_cfg.get("max_model_len"))
     if max_len is None:
         max_len = 2048
+        assumed.append("max_model_len")
         notes.append("max_model_len not reported; prompts kept under 2,048 tokens")
     return EngineInfo(engine.base, model, version, kv_blocks, block_size, max_num_seqs, max_len,
-                      notes)
+                      notes, assumed)
 
 
 def ols(xs: list[float], ys: list[float]) -> dict[str, float]:
@@ -309,13 +323,19 @@ def _check(rec: dict[str, Any], prompt_tokens: int, max_tokens: int) -> str | No
 def measure_prefill(engine: Engine, info: EngineInfo, rng: random.Random, *,
                     lengths: tuple[int, ...], reps: int, token_range: tuple[int, int],
                     cached: tuple[int, ...] = (), new: tuple[int, ...] = (),
-                    notes: list[str] | None = None) -> list[dict[str, float]]:
+                    notes: list[str] | None = None,
+                    cold_check: bool = False) -> list[dict[str, float]]:
     """Measure TTFT from sequential prompts with one output token.
 
     Cold prompts of each length come first, then `new` tokens after each `cached` prefix, which a
     request of its own warms first. Agentic traffic is mostly a long cached prefix with few new
     tokens, which cold prompts never measure. The cached-token count is the engine's own report, or
     the warmed prefix when the engine gives none.
+
+    A cold prompt that the engine reports as partly cached stops the run: its timing would be
+    taken for the cost of computing every token. With `cold_check`, the first pass of cold prompts
+    is also checked on the engine's hit counter, for an engine that reports no cached tokens per
+    request.
 
     Returns:
         One dict per request with "rep", "prompt_tokens", "uncached_tokens" and "ttft_s".
@@ -332,6 +352,8 @@ def measure_prefill(engine: Engine, info: EngineInfo, rng: random.Random, *,
         if why:
             raise CalibrationError(f"prefill request ({what}) failed: {why}")
         reported = ((rec["usage"] or {}).get("prompt_tokens_details") or {}).get("cached_tokens")
+        if reported and not assumed_cached:
+            raise CalibrationError(_NOT_COLD.format(tokens=reported, what=what))
         if reported is None and assumed_cached and notes is not None and not notes:
             notes.append("the engine does not report per-request cached tokens "
                          "(--enable-prompt-tokens-details); each warmed prefix was assumed cached")
@@ -341,8 +363,14 @@ def measure_prefill(engine: Engine, info: EngineInfo, rng: random.Random, *,
 
     points = []
     for rep in range(reps):
+        before = settled_metrics(engine) if cold_check and rep == 0 else None
         for n in lengths:
             points.append(timed(_prompt(rng, n, token_range), 0, f"{n} cold tokens", rep))
+        if before is not None:
+            hits = _delta(before, settled_metrics(engine), "hits")
+            if hits > 0:
+                raise CalibrationError(_NOT_COLD.format(tokens=f"{hits:,.0f}",
+                                                        what="the cold prompts"))
         for c in prefixes:
             for n in new:
                 if n <= 0 or c + n > cap:
@@ -355,6 +383,14 @@ def measure_prefill(engine: Engine, info: EngineInfo, rng: random.Random, *,
                 points.append(timed(prefix + _prompt(rng, n, token_range), c,
                                     f"{n} new tokens after {c} cached", rep))
     return points
+
+
+_NOT_COLD = (
+    "the engine found {tokens} cached tokens for {what}, which are random and were never sent in "
+    "this run. Either its cache holds them from an earlier run with the same --seed, or "
+    "something else is sending requests to it. A prompt timed as cold must be cold: run again "
+    "without --seed (a new seed is drawn), or restart the engine, and keep other traffic away."
+)
 
 
 def measure_decode(engine: Engine, info: EngineInfo, rng: random.Random, *,
@@ -481,6 +517,20 @@ def predict_check(work: list[tuple[str, list[int]]], profile: CostProfile):
                record_per_request=True)
 
 
+def check_fits_cache(work: list[tuple[str, list[int]]], info: EngineInfo) -> None:
+    """Refuse a check workload that needs more than half the engine's cache.
+
+    Above that the check would evict its own blocks, and it is meant to test the rules without
+    eviction. `calibrate` calls this before any timing, so that a small cache is refused in the
+    first second and not after minutes of measurements.
+    """
+    blocks = len({h for _, ids in work for h in chain_hashes(ids, info.block_size)}) + len(work)
+    if blocks > info.kv_cache_blocks // 2:
+        raise CalibrationError(
+            f"the check needs ~{blocks:,} blocks, more than half this engine's cache "
+            f"({info.kv_cache_blocks:,}); pass fewer --check-sessions")
+
+
 def check_cache_model(engine: Engine, info: EngineInfo, profile: CostProfile,
                       rng: random.Random, *, sessions: int, turns: int,
                       token_range: tuple[int, int]) -> dict[str, Any]:
@@ -490,11 +540,7 @@ def check_cache_model(engine: Engine, info: EngineInfo, profile: CostProfile,
     prefix matching on the engine, but not eviction under pressure.
     """
     work = check_workload(rng, sessions, turns, token_range)
-    blocks = len({h for _, ids in work for h in chain_hashes(ids, info.block_size)}) + len(work)
-    if blocks > info.kv_cache_blocks // 2:
-        raise CalibrationError(
-            f"the check needs ~{blocks:,} blocks, more than half this engine's cache "
-            f"({info.kv_cache_blocks:,}); pass fewer --check-sessions")
+    check_fits_cache(work, info)
     # A cold cache if the engine allows it (vLLM serves the reset with VLLM_SERVER_DEV_MODE=1).
     # Without one the check still holds: it fits in half the cache and uses fresh random prompts,
     # so older blocks are evicted before any of its own.
@@ -566,7 +612,7 @@ def calibrate(engine: Engine, *, model: str | None = None, gpu: str | None = Non
               decode_batches: tuple[int, ...] = DEFAULT_DECODE_BATCHES,
               decode_contexts: tuple[int, ...] = DEFAULT_DECODE_CONTEXTS,
               decode_tokens: int = 64, check_sessions: int = 16, check_turns: int = 3,
-              max_error: float = 0.05, seed: int = 0,
+              max_error: float = 0.05, seed: int | None = None,
               token_range: tuple[int, int] = DEFAULT_TOKEN_RANGE,
               log=print) -> tuple[dict[str, Any], bool]:
     """Probe the engine, fit the timing profile and check the cache model.
@@ -575,24 +621,45 @@ def calibrate(engine: Engine, *, model: str | None = None, gpu: str | None = Non
     traffic are extrapolated. The profile is marked calibrated only if the hit-rate error is within
     `max_error` and every per-request cached-token count the engine reports matches the model.
 
+    Args:
+        seed: The seed of every random prompt. None draws a new one, which the profile records.
+            Give a seed only to send the prompts of an earlier run again, to an engine whose
+            cache no longer holds them.
+
     Returns:
         The profile as a JSON-ready dict, and whether it is calibrated.
     """
+    if decode_tokens < MIN_DECODE_TOKENS:
+        raise CalibrationError(
+            f"decode_tokens must be at least {MIN_DECODE_TOKENS}: the first {DECODE_SKIP_TOKENS} "
+            "tokens are left out of the timing, and it measures between tokens")
+    drawn = seed is None
+    if seed is None:
+        seed = random.SystemRandom().randrange(2**32)
     rng = random.Random(seed)
     info = probe(engine, model=model, kv_blocks=kv_blocks, block_size=block_size,
                  max_num_seqs=max_num_seqs)
+    # Before any timing: the measurements take minutes, and this needs none of them.
+    check_fits_cache(check_workload(random.Random(f"check-{seed}"), check_sessions, check_turns,
+                                    token_range), info)
     gpu = gpu or _local_gpu(engine.base) or "unknown"
     log(f"engine   {info.base} · vLLM {info.version} · {info.model} · GPU {gpu}")
     for note in info.notes:
         log(f"         {note}")
+    log(f"seed     {seed}" + (" (drawn for this run)" if drawn else ""))
 
     prefill_notes: list[str] = []
     prefill = measure_prefill(engine, info, rng, lengths=prefill_lengths, reps=reps,
                               token_range=token_range, cached=prefill_cached, new=prefill_new,
-                              notes=prefill_notes)
+                              notes=prefill_notes, cold_check=True)
     decode = measure_decode(engine, info, rng, batches=decode_batches, contexts=decode_contexts,
                             output_tokens=decode_tokens, token_range=token_range, reps=reps)
     f = fit(prefill, decode, output_tokens=decode_tokens)
+    if not f["prefill_per_token_s"] and not f["prefill_attn_s"]:
+        raise CalibrationError(
+            "the time to first token did not grow with the number of new prompt tokens, so no "
+            "prefill cost can be fitted. That is what an engine does when it finds every prompt "
+            "in its cache. Check that nothing else sends it requests, and run again.")
     replicates = fit_replicates(prefill, decode, output_tokens=decode_tokens)
     cells = [r for r in decode if r["valid"]]
     log(f"decode   {f['decode_base_s'] * 1e3:.1f} ms + {f['decode_per_seq_s'] * 1e3:.2f} ms × "

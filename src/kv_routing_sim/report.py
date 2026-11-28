@@ -8,6 +8,7 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
+from . import __version__
 from .traces.adapters import agentx
 
 SLO_MARKS = {True: "yes", False: "no", None: "—"}
@@ -24,6 +25,16 @@ def to_json(payload: Any, *, indent: int | None = None) -> str:
     reject.
     """
     return json.dumps(_finite(payload), indent=indent, allow_nan=False)
+
+
+def json_report(report: dict[str, Any], *, indent: int | None = 2) -> str:
+    """A report as JSON, with the sentences that qualify its answer and the version that made it.
+
+    The Markdown report prints those sentences next to the recommendation. A program that reads
+    the JSON must get them too: an answer for a log that was half skipped is not the same answer.
+    """
+    notes = [{"text": n.text, "warning": n.warning} for n in recommendation_notes(report)]
+    return to_json({"version": __version__, **report, "notes": notes}, indent=indent)
 
 
 def _finite(node: Any) -> Any:
@@ -64,13 +75,16 @@ def recommendation_notes(report: dict[str, Any]) -> list[Note]:
     notes = []
     if rec.get("tied_with"):
         tied = ", ".join(rec["tied_with"])
-        notes.append(Note(f"tied on replicas with: {tied} (between these the rupee gap is noise)"))
+        notes.append(Note(f"tied on replicas with: {tied} (the same fleet costs the same: the "
+                          "rupee gap between these only counts how many requests each kept "
+                          "within the SLO)"))
     # A cost difference only means something between two configurations that both meet the SLO.
     baseline = rec.get("baseline") or {}
     if (rec.get("inr_delta_pct_vs_baseline") is not None and chosen.get("meets_slo")
             and baseline.get("meets_slo") and baseline.get("policy") != chosen["policy"]):
+        delta = rec["replica_delta_vs_baseline"]
         notes.append(Note(f"vs round-robin: {rec['inr_delta_pct_vs_baseline']:+.1f}% cost, "
-                          f"{rec['replica_delta_vs_baseline']:+d} replicas"))
+                          f"{delta:+d} {'replica' if abs(delta) == 1 else 'replicas'}"))
     elif chosen.get("meets_slo") and baseline.get("meets_slo") is False:
         notes.append(Note("round-robin met the SLO on none of the replica counts swept, so there "
                           "is no cost to compare with."))
@@ -90,6 +104,13 @@ def recommendation_notes(report: dict[str, Any]) -> list[Note]:
             f"{prompts['longest_measured']:,} tokens, the longest this profile was timed on (the "
             f"longest here has {prompts['longest_here']:,}). Their timings are extrapolated.",
             warning=True))
+    limit = (report.get("targets") or {}).get("tpot_p95_ms")
+    points = report.get("points") or []
+    if limit is not None and points and all(p.get("p95_tpot_ms") is None for p in points):
+        notes.append(Note(
+            "Time per output token: no request here has more than one output token, so there is "
+            f"no time per token to hold against the {limit:,.0f} ms limit. The fleet is sized on "
+            "the first token alone.", warning=True))
     scaling = (report.get("trace") or {}).get("scaling") or {}
     if scaling.get("token_scale", 1) != 1:
         block_size = (report.get("profile") or {}).get("block_size", 16)
@@ -98,15 +119,20 @@ def recommendation_notes(report: dict[str, Any]) -> list[Note]:
 
 
 def _trace_notes(report: dict[str, Any]) -> list[Note]:
-    """Say what the reader skipped or assumed. The fleet is sized for what was read.
+    """Say what was read, and what the reader skipped or assumed. The fleet is sized for that.
 
-    A log with many skipped records is replayed at a lower load than it had, and an answer length
-    taken from `max_tokens` is the longest the answer could be. Both change the answer, so both
-    are said next to it and not only in the trace's statistics.
+    A log with many skipped records is replayed at a lower load than it had, an answer length
+    taken from `max_tokens` is the longest the answer could be, and a log without session ids has
+    no conversations to keep together. Each changes the answer, so each is said next to it and
+    not only in the trace's statistics.
     """
     trace = report.get("trace") or {}
     notes = []
     skipped, read = trace.get("skipped_lines") or 0, trace.get("requests") or 0
+    traffic = trace.get("traffic")
+    if traffic:
+        notes.append(Note(_traffic_line(traffic, read)))
+        notes += _session_notes(traffic, read)
     if skipped:
         reasons = ", ".join(f"{n:,} {reason}" for reason, n
                             in sorted((trace.get("skip_reasons") or {}).items()))
@@ -126,7 +152,96 @@ def _trace_notes(report: dict[str, Any]) -> list[Note]:
         notes.append(Note(
             f"Session ids: {sessions:,} sessions had an id that an earlier session already had. "
             "Each was read as a separate session.", warning=True))
+    renamed = trace.get("renamed_duplicate_ids") or 0
+    if renamed:
+        notes.append(Note(
+            f"Request ids: {renamed:,} requests had an id that an earlier request already had, "
+            "and were renamed. If the log holds the same requests twice, the load simulated is "
+            "too high.", warning=True))
+    text = trace.get("prompt_text")
+    if text:
+        notes.append(Note(_prompt_text_line(text, read), warning=True))
+    differ = assumed.get("prompt_count_differs_from_token_ids")
+    if differ:
+        notes.append(Note(
+            f"Prompt lengths: {differ:,} requests give a prompt-token count that is not the "
+            "number of their token ids. The token ids were used.", warning=True))
     return notes
+
+
+def _n(count: int, one: str) -> str:
+    """1 request, 2 requests."""
+    return f"{count:,} {one}" if count == 1 else f"{count:,} {one}s"
+
+
+def _span(seconds: float) -> str:
+    """A length of time in the unit a reader would use for it."""
+    for limit, unit, name in ((120, 1, "s"), (7200, 60, "minutes"), (172_800, 3600, "hours"),
+                              (2 * 31_557_600, 86_400, "days")):
+        if seconds < limit:
+            return f"{seconds / unit:.0f} s" if unit == 1 else f"{seconds / unit:,.1f} {name}"
+    return f"{seconds / 31_557_600:,.1f} years"
+
+
+def _rate(per_second: float) -> str:
+    """Requests per second, or per minute, hour or day when a second holds too few to read."""
+    for unit, name in ((1, "second"), (60, "minute"), (3600, "hour"), (86_400, "day")):
+        value = per_second * unit
+        if value >= 0.1 or name == "day":
+            digits = 0 if value >= 100 else 1 if value >= 1 else 2
+            return (f"{value:,.{digits}f} per {name}" if value >= 0.005
+                    else f"under 0.01 per {name}")
+    raise AssertionError("unreachable")
+
+
+def _traffic_line(traffic: dict[str, Any], read: int) -> str:
+    """What was read, in terms a user can check against the log before trusting the answer."""
+    sessions = traffic["sessions"] + traffic["requests_without_session_id"]
+    span = traffic["duration_s"]
+    over = f" over {_span(span)} ({_rate(read / span)})" if span > 0 else " at one instant"
+    return (f"Traffic read: {_n(read, 'request')} in {_n(sessions, 'session')}{over}, with "
+            f"{traffic['prompt_tokens']:,} prompt tokens and {traffic['output_tokens']:,} answer "
+            "tokens.")
+
+
+def _session_notes(traffic: dict[str, Any], read: int) -> list[Note]:
+    """Warn when the log gives the session-aware policies nothing to work with."""
+    without, named = traffic["requests_without_session_id"], traffic["sessions"]
+    if without == read:
+        return [Note(
+            "Sessions: no request in this log has a session id, so each request was read as a "
+            "conversation of its own. `session-sticky` then routes like `least-loaded`, and "
+            "this answer says nothing about keeping a conversation on one replica.",
+            warning=True)]
+    if without:
+        return [Note(
+            f"Sessions: {without:,} of {read:,} requests have no session id. Each of them was "
+            "read as a conversation of its own.", warning=True)]
+    if named == 1 and read > 1:
+        return [Note(
+            f"Sessions: all {read:,} requests have the same session id, so the log was read as "
+            "one conversation, and `session-sticky` sends all of it to one replica. If that "
+            "field names a user or a key and not a conversation, this answer is not for your "
+            "traffic.", warning=True)]
+    return []
+
+
+def _prompt_text_line(text: dict[str, Any], read: int) -> str:
+    """Say that prompts came as text, and what the log's own token counts did to their lengths."""
+    line = (f"Prompt text: {text['requests']:,} of {read:,} requests gave their prompt as text, "
+            "not as token ids. The text was cut into stand-in tokens of about four characters, "
+            "so block boundaries differ from the engine's and the hit rates are approximate.")
+    counted, stand_in = text.get("log_prompt_tokens") or 0, text.get("stand_in_tokens") or 0
+    scale = text.get("tokens_per_stand_in_token", 1)
+    if counted and stand_in:
+        if scale != 1:
+            line += (f" The log's own counts give {counted:,} prompt tokens where the text gave "
+                     f"{stand_in:,} stand-ins, so each stand-in was counted as {scale:.2f} "
+                     "tokens.")
+        if not 0.5 <= counted / stand_in <= 2:
+            line += (" A tokenizer does not explain a difference that large: check that the log "
+                     "holds the whole prompt. Images are in the count and not in the text.")
+    return line + " A log with token ids is exact."
 
 
 def _recommendation_section(report: dict[str, Any]) -> list[str]:
@@ -244,8 +359,18 @@ def _firmness_line(row: dict[str, Any], spread: dict[str, Any]) -> str:
         return (f"How firm: the same count on each of the calibration's {repeats} repeats taken "
                 "alone; still allow one more, because another calibration run can differ by a "
                 "replica.")
-    return (f"How firm: {_count(row['min'], top)} to {_count(row['max'], top)} replicas across "
-            f"the calibration's {repeats} repeats taken alone; size for the larger, plus one.")
+    if row["max"] is None:
+        return (f"How firm: not firm. Across the calibration's {repeats} repeats taken alone, "
+                f"the count runs from {row['min']} to more than the {top} replicas swept: on at "
+                "least one repeat the target is not met at all. Sweep more replicas before "
+                "sizing.")
+    return (f"How firm: {row['min']} to {row['max']} replicas across the calibration's {repeats} "
+            "repeats taken alone; size for the larger, plus one.")
+
+
+def _ms(value: float) -> str:
+    """Milliseconds with one decimal below 1,000, so 92.8 and 99.7 do not both read as a limit."""
+    return f"{value:,.1f}" if abs(value) < 1000 else f"{value:,.0f}"
 
 
 def _edge_line(edge: dict[str, Any]) -> str:
@@ -255,7 +380,7 @@ def _edge_line(edge: dict[str, Any]) -> str:
     def moved(label: str, pair: list, factor: float | None) -> str | None:
         if factor is None:
             return None
-        return f"{label} {pair[0]:,.0f} to {pair[1]:,.0f} ms (×{factor:.2f})"
+        return f"{label} {_ms(pair[0])} to {_ms(pair[1])} ms (×{factor:.2f})"
 
     changes = [m for m in (moved("p95 TTFT", edge["p95_ttft_ms"], edge["ttft_factor"]),
                            moved("p95 time per token", edge["p95_tpot_ms"], edge["tpot_factor"]))
@@ -270,8 +395,8 @@ def _edge_line(edge: dict[str, Any]) -> str:
                 "this count: size at least one replica higher, and measure.")
     if verdict == "edge":
         return (f"At the edge: with timings {pct}% slower this configuration no longer meets the "
-                f"SLO ({what}). Two calibrations of the same GPU differ by that much: allow one "
-                "replica more.")
+                f"SLO on every seed ({what}; these are means over the seeds). Two calibrations "
+                "of the same GPU differ by that much: allow one replica more.")
     if verdict == "not_met":
         return f"With timings {pct}% slower: {what}."
     return f"Not at the edge: with timings {pct}% slower it still meets the SLO ({what})."

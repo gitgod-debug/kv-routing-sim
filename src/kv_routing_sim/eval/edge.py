@@ -58,6 +58,7 @@ def edge_check(
     slowdown: float = SLOWDOWN,
     knee_factor: float = KNEE_FACTOR,
     on_run: RunCallback | None = None,
+    policy_kwargs: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Rerun the chosen configuration on timings `slowdown` slower and classify the change.
 
@@ -68,7 +69,7 @@ def edge_check(
     """
     points, _ = sweep(trace, policies=[chosen.policy], replica_counts=[chosen.n_replicas],
                       seeds=seeds, profile=slowed(profile, slowdown), cost=cost,
-                      trace_info=trace_info, on_run=on_run)
+                      trace_info=trace_info, on_run=on_run, policy_kwargs=policy_kwargs)
     after = points[0]
     ttft = _factor(chosen.p95_ttft_ms, after.p95_ttft_ms)
     tpot = _factor(chosen.p95_tpot_ms, after.p95_tpot_ms)

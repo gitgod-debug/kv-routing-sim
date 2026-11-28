@@ -10,8 +10,9 @@ points at this version's tag on GitHub. The README in the repository is left as 
 
 After building it checks three things:
   1. `twine check` accepts both files;
-  2. the source package holds src/, tests/, the README, the licence and pyproject.toml, and
-     nothing else;
+  2. the source package holds src/, the README, the licence and pyproject.toml, and nothing
+     else. The tests are not in it: they check the results stored in the repository, and run
+     from a clone;
   3. the wheel installs into an empty environment with PyYAML alone, and `kvsim generate` and
      `kvsim replay` run from it.
 Needs the `build` and `twine` packages. Uploading is a separate step, done by hand.
@@ -31,8 +32,8 @@ import tomllib
 import venv
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
-SDIST_MAY_HOLD = ("src/", "tests/", "README.md", "LICENSE", "pyproject.toml", "PKG-INFO",
-                  "setup.cfg")
+SDIST_MAY_HOLD = ("src/", "README.md", "LICENSE", "pyproject.toml", "PKG-INFO", "setup.cfg",
+                  "MANIFEST.in")
 IMAGE = (".gif", ".png", ".svg", ".jpg", ".jpeg", ".webp")
 # A Markdown link or image, and the three HTML attributes the README uses.
 _MARKDOWN = re.compile(r"(\]\()([^)\s]+)(\))")

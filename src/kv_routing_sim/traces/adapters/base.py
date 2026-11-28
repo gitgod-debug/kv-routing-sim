@@ -1,7 +1,7 @@
 """Shared machinery for JSONL trace adapters.
 
 A malformed line is skipped and counted by reason in `TraceStats`, since real serving logs are
-dirty; a malformed configuration fails at startup instead (ADR-004).
+dirty; a malformed configuration fails at startup instead.
 """
 
 from __future__ import annotations
@@ -14,17 +14,22 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Protocol
 
-from ..hashing import DEFAULT_BLOCK_SIZE, approx_token_ids, chain_hashes
-from ..schema import NormalizedRequest, TraceStats
+from ..hashing import DEFAULT_BLOCK_SIZE, approx_token_ids, chain_hashes, scaled_chain_hashes
+from ..schema import LARGEST_SECONDS, NormalizedRequest, TraceStats
 
 # What converting one record's fields can raise. Each skips that record, never the whole file.
 RECORD_ERRORS = (ValueError, TypeError, OverflowError, AttributeError, KeyError, IndexError)
 # What decoding one line can raise: text that is not JSON, an integer of thousands of digits, or
 # nesting so deep that the decoder gives up. Each skips that line.
 LINE_ERRORS = (ValueError, RecursionError)
-# Seconds since the epoch stay below this until the year 5138. A larger time is in milliseconds
-# or finer, or is not a time.
-LARGEST_SECONDS = 1e11
+# Seconds since the epoch are above the first of these from 2001 on. In a log that has such times,
+# one below the second (1973) is a missing time written as 0, not a request of that year.
+EPOCH_FROM = 1e9
+NOT_AN_EPOCH_TIME = 1e8
+# A log with prompt text and token counts says how many real tokens one stand-in token is. Within
+# 2% the stand-ins are taken as they are. Beyond a factor of 16 the text is not the whole prompt.
+TEXT_SCALE_TOLERANCE = 0.02
+TEXT_SCALE_RANGE = (1 / 16, 16.0)
 
 
 class RecordMapper(Protocol):
@@ -96,11 +101,14 @@ def whole_number(value: Any) -> int:
     raise TypeError(f"a {type(value).__name__} is not a count")
 
 
-def unique_id(request_id: str, taken: dict[str, int], stats: TraceStats) -> str:
+def unique_id(request_id: str, taken: dict[str, int], stats: TraceStats, *,
+              automatic: bool = False) -> str:
     """Return the id, or the id with #2, #3, ... appended if an earlier request already has it.
 
     Two requests with one id would share one entry in the simulator's books. `taken` holds every
-    id given out so far, each with the last suffix tried for it.
+    id given out so far, each with the last suffix tried for it. A rename is counted, unless the
+    id is `automatic`: one the reader made up for a line without an id, which says nothing about
+    the log.
     """
     if request_id not in taken:
         taken[request_id] = 1
@@ -113,30 +121,32 @@ def unique_id(request_id: str, taken: dict[str, int], stats: TraceStats) -> str:
             break
     taken[request_id] = n
     taken[renamed] = 1
-    stats.renamed_duplicate_ids += 1
+    if not automatic:
+        stats.renamed_duplicate_ids += 1
     return renamed
 
 
-def stream_jsonl(
-    path: str | Path,
-    mapper: RecordMapper,
-    *,
-    block_size: int = DEFAULT_BLOCK_SIZE,
-    salt: int = 0,
-    stats: TraceStats | None = None,
-) -> Iterator[NormalizedRequest]:
-    """Read a JSONL trace as `NormalizedRequest`s, in order of arrival.
+def printable(text: str) -> str:
+    """The text with anything that cannot be written as UTF-8 spelled out, such as \\ud800.
 
-    The prompt is hashed here and discarded (ADR-002), so nothing downstream sees prompt text or
-    token ids. Time starts at the earliest valid timestamp, so the file is read to the end before
-    the first request is returned. Requests that arrive together keep the file's order.
-
-    Raises:
-        ValueError: a timestamp is too large to be seconds. Read as seconds, a log in milliseconds
-            would be replayed a thousand times slower, so it is refused.
+    Half a surrogate pair in an id would stop the report from being written.
     """
-    stats = stats if stats is not None else TraceStats()
-    rows = []  # (timestamp, request id, block hashes, prompt tokens, output tokens, session id)
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _read_rows(
+    path: str | Path, mapper: RecordMapper, block_size: int, salt: int, text_scale: float,
+) -> tuple[list[tuple], TraceStats, dict[str, int]]:
+    """Read every usable record of the file once.
+
+    Returns:
+        The rows (timestamp, request id, whether the id is the reader's own, block hashes, prompt
+        tokens, output tokens, session id), what was skipped and assumed, and the totals for the
+        records that gave their prompt as text.
+    """
+    stats = TraceStats()
+    text_totals = {"requests": 0, "with_count": 0, "counted_tokens": 0, "stand_in_tokens": 0}
+    rows = []
 
     with open_maybe_gzip(path) as fh:
         for index, line in enumerate(fh):
@@ -162,13 +172,17 @@ def stream_jsonl(
                 continue
 
             token_ids = fields.get("token_ids")
-            if token_ids is None:
+            from_text = token_ids is None
+            if from_text:
                 text = fields.get("prompt_text")
                 if text is None:
                     stats.skip("no_prompt_tokens_or_text")
                     continue
+                if not isinstance(text, str):  # a list of prompts, or an object: not one prompt
+                    stats.skip("invalid_record")
+                    continue
                 try:
-                    token_ids = approx_token_ids(str(text))
+                    token_ids = approx_token_ids(text)
                 except ValueError:  # text that cannot be encoded, such as half a surrogate pair
                     stats.skip("invalid_record")
                     continue
@@ -188,26 +202,76 @@ def stream_jsonl(
                     raise TypeError("token ids must be a list")
                 if not all(type(t) is int for t in token_ids):  # plain integers need no reading
                     token_ids = [whole_number(t) for t in token_ids]
-                # `or` would treat a legitimate 0 as missing; be explicit.
                 pt = fields.get("prompt_tokens")
-                prompt_tokens = whole_number(pt) if pt is not None else len(token_ids)
+                counted = whole_number(pt) if pt is not None else None
                 output_tokens = whole_number(ot)
-                hashes = chain_hashes(token_ids, block_size, salt)
-                request_id = str(fields.get("request_id") or f"r{index}")
+                if from_text:
+                    hashes, prompt_tokens = scaled_chain_hashes(token_ids, text_scale, block_size,
+                                                                salt)
+                else:
+                    # The token ids are the prompt. A count beside them that says otherwise would
+                    # add tokens no block holds, or name blocks the prompt does not reach.
+                    hashes = chain_hashes(token_ids, block_size, salt)
+                    prompt_tokens = len(token_ids)
+                given = fields.get("request_id")
+                automatic = given is None or given == ""
+                request_id = f"r{index}" if automatic else printable(str(given))
                 sid = fields.get("session_id")
-                session_id = str(sid) if sid is not None else None
+                session_id = printable(str(sid)) if sid is not None else None
             except RECORD_ERRORS:
                 stats.skip("invalid_record")
                 continue
-            if prompt_tokens < 0 or output_tokens < 0:
+            if output_tokens < 0 or (counted is not None and counted < 0):
                 stats.skip("invalid_record")
                 continue
-            if prompt_tokens == 0 or not token_ids:
+            if prompt_tokens == 0 or not token_ids or counted == 0:
                 stats.skip("empty_prompt")
                 continue
             if from_limit:
                 stats.assume("max_tokens_as_output_length")
-            rows.append((ts, request_id, hashes, prompt_tokens, output_tokens, session_id))
+            if from_text:
+                text_totals["requests"] += 1
+                if counted is not None:
+                    text_totals["with_count"] += 1
+                    text_totals["counted_tokens"] += counted
+                    text_totals["stand_in_tokens"] += len(token_ids)
+            elif counted is not None and counted != prompt_tokens:
+                stats.assume("prompt_count_differs_from_token_ids")
+            rows.append((ts, request_id, automatic, hashes, prompt_tokens, output_tokens,
+                         session_id))
+    return rows, stats, text_totals
+
+
+def stream_jsonl(
+    path: str | Path,
+    mapper: RecordMapper,
+    *,
+    block_size: int = DEFAULT_BLOCK_SIZE,
+    salt: int = 0,
+    stats: TraceStats | None = None,
+) -> Iterator[NormalizedRequest]:
+    """Read a JSONL trace as `NormalizedRequest`s, in order of arrival.
+
+    The prompt is hashed here and discarded, so nothing downstream sees prompt text or token ids.
+    Time starts at the earliest valid timestamp, so the file is read to the end before the first
+    request is returned. Requests that arrive together keep the file's order.
+
+    A prompt given as token ids is taken as it is. A prompt given as text is cut into stand-in
+    tokens. When the log also has the engine's token counts for such prompts, the file is read a
+    second time, with each stand-in token counted as the factor that makes the totals equal.
+
+    Raises:
+        ValueError: a timestamp is too large to be seconds. Read as seconds, a log in milliseconds
+            would be replayed a thousand times slower, so it is refused.
+    """
+    stats = stats if stats is not None else TraceStats()
+    rows, found, text = _read_rows(path, mapper, block_size, salt, 1.0)
+    scale = 1.0
+    if text["counted_tokens"] and text["stand_in_tokens"]:
+        ratio = text["counted_tokens"] / text["stand_in_tokens"]
+        if abs(ratio - 1.0) > TEXT_SCALE_TOLERANCE:
+            scale = min(max(ratio, TEXT_SCALE_RANGE[0]), TEXT_SCALE_RANGE[1])
+            rows, found, text = _read_rows(path, mapper, block_size, salt, scale)
 
     if rows:
         largest = max((row[0] for row in rows), key=abs)
@@ -216,15 +280,34 @@ def stream_jsonl(
                 f"a timestamp of {largest:,.0f} is too large to be seconds. This format takes "
                 "seconds, since the epoch or from any start. If the log has milliseconds, divide "
                 "them by 1,000 first")
+        if largest >= EPOCH_FROM:
+            kept = [row for row in rows if row[0] >= NOT_AN_EPOCH_TIME]
+            for _ in range(len(rows) - len(kept)):
+                found.skip("timestamp_far_before_the_rest")
+            rows = kept
+
+    stats.skipped_lines += found.skipped_lines
+    for reason, n in found.skip_reasons.items():
+        stats.skip_reasons[reason] = stats.skip_reasons.get(reason, 0) + n
+    for kind, n in found.assumed.items():
+        stats.assumed[kind] = stats.assumed.get(kind, 0) + n
+    if text["requests"]:
+        stats.prompt_text = {
+            "requests": text["requests"],
+            "requests_with_a_token_count": text["with_count"],
+            "tokens_per_stand_in_token": round(scale, 4),
+            "log_prompt_tokens": text["counted_tokens"],
+            "stand_in_tokens": text["stand_in_tokens"],
+        }
 
     # Elapsed time from the earliest request: absolute epochs differ between logs and are not
     # comparable. The sort is stable, so equal times keep the file's order.
     rows.sort(key=lambda row: row[0])
     taken: dict[str, int] = {}
-    for ts, request_id, hashes, prompt_tokens, output_tokens, session_id in rows:
+    for ts, request_id, automatic, hashes, prompt_tokens, output_tokens, session_id in rows:
         stats.requests += 1
         yield NormalizedRequest(
-            request_id=unique_id(request_id, taken, stats),
+            request_id=unique_id(request_id, taken, stats, automatic=automatic),
             arrival_ts=ts - rows[0][0],
             block_hashes=hashes,
             prompt_tokens=prompt_tokens,

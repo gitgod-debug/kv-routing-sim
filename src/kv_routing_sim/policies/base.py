@@ -1,4 +1,4 @@
-"""The routing-policy interface: what a router can see of the fleet, and the base class (ADR-003).
+"""The routing-policy interface: what a router can see of the fleet, and the base class.
 
 Every tie is broken with the injected `rng`. `min()` silently prefers low indices, which
 concentrates traffic on replica 0 and fabricates cache locality the engine would not have.

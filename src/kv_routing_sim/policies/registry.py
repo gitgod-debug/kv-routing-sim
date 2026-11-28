@@ -1,6 +1,8 @@
-"""Map policy names to classes; the single source of truth for `--policies` (ADR-003)."""
+"""Map policy names to classes; the single source of truth for `--policies`."""
 
 from __future__ import annotations
+
+import inspect
 
 from .base import RoutingPolicy
 from .consistent_hash_prefix import ConsistentHashPrefix
@@ -41,12 +43,39 @@ ALL = (
 BASELINE = RoundRobin.name  # what every delta is measured against
 
 
+def _option_names() -> frozenset[str]:
+    """Every option that some policy takes, and `profile`, which a run passes to all of them."""
+    names = {"profile"}
+    for cls in REGISTRY.values():
+        for klass in cls.__mro__:
+            init = klass.__dict__.get("__init__")
+            if init is None or klass is object:
+                continue
+            names.update(p.name for p in inspect.signature(init).parameters.values()
+                         if p.kind in (p.KEYWORD_ONLY, p.POSITIONAL_OR_KEYWORD)
+                         and p.name not in ("self", "n_replicas"))
+    return frozenset(names)
+
+
+OPTIONS = _option_names()
+
+
 def build(name: str, n_replicas: int, **kwargs: object) -> RoutingPolicy:
-    """Construct a policy by name; an unknown name raises ValueError (ADR-004)."""
+    """Construct a policy by name.
+
+    Raises:
+        ValueError: an unknown name, or an option that no policy takes. A policy ignores another
+            policy's option, so one set of options can be given to several. A name that none of
+            them knows is a typo, and a typo must not run with the default in its place.
+    """
     try:
         cls = REGISTRY[name]
     except KeyError:
         raise ValueError(f"unknown policy {name!r}; available: {list(REGISTRY)}") from None
+    unknown = sorted(set(kwargs) - OPTIONS)
+    if unknown:
+        raise ValueError(f"unknown policy option {unknown[0]!r}. The policies take: "
+                         f"{', '.join(sorted(OPTIONS - {'profile'}))}")
     return cls(n_replicas, **kwargs)
 
 

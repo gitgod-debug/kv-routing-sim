@@ -60,6 +60,11 @@ def to_point(result: RunResult, cost: CostModel | None) -> Point:
     if cost is not None and result.makespan_s > 0:
         ok = successful_requests(result.ttft_ms, cost.ttft_p95_slo_ms, result.tpot_ms,
                                  cost.tpot_p95_slo_ms)
+        measured = len(result.ttft_ms)
+        if 0 < measured < result.completed:
+            # Requests of the warm-up have no latency on record, but the fleet was paid for while
+            # it served them. The share that met the SLO is taken from the measured requests.
+            ok = ok / measured * result.completed
         per_hour = ok / result.makespan_s * 3600.0
         inr = cost.inr_per_1k_requests(
             n_replicas=result.n_replicas, successful_requests_per_hour=per_hour

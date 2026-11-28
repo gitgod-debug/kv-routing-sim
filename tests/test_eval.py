@@ -256,3 +256,114 @@ def test_the_recommendations_reason_names_the_slo_it_was_decided_on():
     failed = [_p("round-robin", 2, 0.7, 4000.0, 9.0, meets=False)]
     assert "NO configuration met the SLO (p95" in recommend(
         failed, slo="SLO (p95 TTFT and p95 time per output token)").reason
+
+
+# A third review, after release 0.2.0: cost model fields that changed nothing.
+
+_FOUR_GPUS = """
+    fx: {{usd_to_inr: 80.0, source: test, date: 2026-09-20}}
+    compute: {{sku: g4dn.12xlarge, gpus_per_instance: 4, price_per_hour_usd: 4.0, source: test,
+              date: 2026-09-20{compute}}}
+    slo: {{ttft_p95_ms: 2000.0, source: test, date: 2026-09-20{slo}}}
+    {top}
+"""
+
+
+def _model(tmp_path, *, compute="", slo="", top=""):
+    p = tmp_path / "cost.yaml"
+    p.write_text(textwrap.dedent(_FOUR_GPUS.format(compute=compute, slo=slo, top=top)))
+    return CostModel.from_yaml(p)
+
+
+def test_an_instance_with_several_gpus_is_paid_for_whole(tmp_path):
+    """`gpus_per_instance` was never read: a 4-GPU instance was charged once per replica. A
+    replica uses one GPU, so four replicas are one instance, and a fifth needs a second."""
+    m = _model(tmp_path)
+    assert [m.instances(n) for n in (1, 2, 4, 5, 8, 9)] == [1, 1, 1, 2, 2, 3]
+    # One instance: $4/h x 80 = INR 320/h, whether one GPU is used or all four.
+    for replicas in (1, 4):
+        assert m.inr_per_1k_requests(n_replicas=replicas, successful_requests_per_hour=3600.0) \
+            == pytest.approx(320.0 / 3600.0 * 1000.0)
+    assert m.inr_per_1k_requests(n_replicas=5, successful_requests_per_hour=3600.0) \
+        == pytest.approx(640.0 / 3600.0 * 1000.0)
+    # The shipped model has one GPU per instance, so its cost is the replica count times the price.
+    shipped = CostModel.from_yaml("configs/cost_model.yaml")
+    assert shipped.gpus_per_instance == 1 and shipped.instances(7) == 7
+
+
+@pytest.mark.parametrize(("part", "message"), [
+    ({"slo": ", tpot_p95: 100"}, ("slo.tpot_p95 is not a field of a cost model. The fields of "
+                                  "slo are: ttft_p95_ms, tpot_p95_ms, source, date, note")),
+    ({"compute": ", price_usd: 3"}, "compute.price_usd is not a field of a cost model"),
+    ({"top": "currency: USD"}, "currency must be INR, got 'USD'"),
+    ({"top": "schema_version: 2"}, "schema_version must be 1, got 2"),
+    ({"compute": ", note: mine"}, None),  # a note is the reader's own
+    ({"top": "currency: inr"}, None),
+])
+def test_a_field_the_cost_model_does_not_have_is_refused(tmp_path, part, message):
+    """A mistyped `tpot_p95` was ignored, and the per-token limit it meant was never applied."""
+    if message is None:
+        assert _model(tmp_path, **part).price_per_hour_usd == 4.0
+        return
+    with pytest.raises(ValueError) as caught:
+        _model(tmp_path, **part)
+    assert message in str(caught.value)
+
+
+@pytest.mark.parametrize(("text", "message"), [
+    ("fx: {source: a}\ncompute: {sku: a, price_per_hour_usd: 1}\nslo: {ttft_p95_ms: 2000}",
+     "fx.usd_to_inr is missing"),
+    ("fx: {usd_to_inr: 80}\ncompute: {sku: a, price_per_hour_usd: 1}\nslo: {source: a}",
+     "slo.ttft_p95_ms is missing"),
+    ("fx: {usd_to_inr: 80}\ncompute: {price_per_hour_usd: 1}\nslo: {ttft_p95_ms: 2000}",
+     "compute.sku is missing"),
+    (("fx: {usd_to_inr: 80}\ncompute: {sku: a, price_per_hour_usd: 1.0e+308}\n"
+      "slo: {ttft_p95_ms: 9}"),
+     "compute.price_per_hour_usd must be a number above 0 and at most 1,000,000"),
+    # YAML 1.1 reads a number written as 1e308, without a dot, as text.
+    ("fx: {usd_to_inr: 80}\ncompute: {sku: a, price_per_hour_usd: 1e308}\nslo: {ttft_p95_ms: 9}",
+     "compute.price_per_hour_usd must be a number, got '1e308'"),
+    (("fx: {usd_to_inr: 80}\ncompute: {sku: a, price_per_hour_usd: 1, gpus_per_instance: 0}\n"
+      "slo: {ttft_p95_ms: 9}"),
+     "compute.gpus_per_instance must be a whole number from 1 to 1,024"),
+    (("fx: {usd_to_inr: 80}\ncompute: {sku: a, price_per_hour_usd: 1, gpus_per_instance: 2.5}\n"
+      "slo: {ttft_p95_ms: 9}"),
+     "compute.gpus_per_instance must be a whole number"),
+])
+def test_a_missing_or_impossible_constant_is_named(tmp_path, text, message):
+    """A missing key was reported as `'ttft_p95_ms'`, and a price of 1e308 gave an infinite cost."""
+    p = tmp_path / "cost.yaml"
+    p.write_text(text + "\n")
+    with pytest.raises((ValueError, TypeError)) as caught:
+        CostModel.from_yaml(p)
+    assert message in str(caught.value)
+
+
+def test_a_file_of_aliases_is_read_in_no_time(tmp_path):
+    """Ten levels of YAML aliases name a billion nodes. Each is visited once."""
+    levels = ["a0: &a0 [x, x, x, x, x, x, x, x]"]
+    levels += [f"a{i}: &a{i} [{', '.join([f'*a{i - 1}'] * 8)}]" for i in range(1, 11)]
+    p = tmp_path / "cost.yaml"
+    p.write_text("\n".join(levels) + "\nfx: {usd_to_inr: 80}\n"
+                 "compute: {sku: a, price_per_hour_usd: 1}\nslo: {ttft_p95_ms: 2000}\n")
+    assert CostModel.from_yaml(p).usd_to_inr == 80.0
+
+
+def test_the_cost_of_a_run_with_a_warm_up_counts_the_whole_run():
+    """The warm-up's requests have no latency on record, but the fleet served them. Counting
+    only the measured ones over the whole run's time doubled the cost of a half warm-up."""
+    from kv_routing_sim.eval.pareto import to_point
+    from kv_routing_sim.sim.cost_model import load_profile
+    from kv_routing_sim.sim.engine import run
+    from kv_routing_sim.traces.generator import AgenticWorkload
+
+    trace, _ = AgenticWorkload(n_sessions=30, turns_per_session=4, arrival_rate=0.3).generate()
+    profile = load_profile("configs/profiles/t4-qwen3-4b-vllm0.30.0-ctx.json")
+    cost = CostModel.from_yaml("configs/cost_model.yaml")
+    whole = run(trace, policy="session-sticky", n_replicas=4, profile=profile)
+    half = run(trace, policy="session-sticky", n_replicas=4, profile=profile,
+               warmup_requests=len(trace) // 2)
+    assert len(half.ttft_ms) == len(trace) // 2 and half.completed == whole.completed
+    # Every request is within the target here, so the share that met it is the same: all.
+    assert max(whole.ttft_ms) < cost.ttft_p95_slo_ms
+    assert to_point(half, cost).inr_per_1k == pytest.approx(to_point(whole, cost).inr_per_1k)

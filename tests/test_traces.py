@@ -753,3 +753,209 @@ def test_agentx_needs_an_id_and_a_list_of_requests(tmp_path):
 def test_the_generator_refuses_a_rate_too_small_for_finite_times():
     with pytest.raises(ValueError, match="at least 1e-09"):
         AgenticWorkload(n_sessions=3, arrival_rate=1e-320)
+
+
+# A third review, after release 0.2.0, from the installed package: logs with prompt text.
+
+
+def _chat(rid, ts, content, *, count=None, out=8, tools=None, session="s", **extra):
+    usage = {"completion_tokens": out}
+    if count is not None:
+        usage["prompt_tokens"] = count
+    row = {"id": rid, "created": ts, "session_id": session, "usage": usage,
+           "messages": [{"role": "system", "content": "you are a helper"},
+                        {"role": "user", "content": content}], **extra}
+    if tools is not None:
+        row["tools"] = tools
+    return row
+
+
+WORDS = " ".join(f"word{i % 37}" for i in range(600))
+
+
+def test_a_token_count_beside_text_sets_the_length_and_keeps_the_shared_prefix(tmp_path):
+    """The same prompt three times, with the engine's count at twice what the text gives. Before,
+    the count set the length and the text set the blocks, so half of every prompt could never be
+    hit. Now each stand-in token counts as two, and a repeat is found whole."""
+    plain = list(adapters.get("openai-log").read(_jsonl(
+        tmp_path, [_chat(f"q{i}", i, WORDS) for i in range(3)], "plain.jsonl")))
+    stand_in = plain[0].prompt_tokens
+    stats = TraceStats()
+    counted = list(adapters.get("openai-log").read(_jsonl(
+        tmp_path, [_chat(f"q{i}", i, WORDS, count=2 * stand_in) for i in range(3)]), stats=stats))
+    assert [r.prompt_tokens for r in counted] == [2 * stand_in] * 3
+    # Every full block of the prompt has a hash, and a repeat has the same ones.
+    assert len(counted[0].block_hashes) == 2 * stand_in // 16
+    assert counted[0].block_hashes == counted[1].block_hashes == counted[2].block_hashes
+    assert stats.as_dict()["prompt_text"] == {
+        "requests": 3, "requests_with_a_token_count": 3, "tokens_per_stand_in_token": 2.0,
+        "log_prompt_tokens": 6 * stand_in, "stand_in_tokens": 3 * stand_in}
+
+
+def test_one_factor_for_the_whole_log_so_that_a_longer_prompt_still_extends_a_shorter(tmp_path):
+    """Turn two re-sends turn one and adds to it. The factor comes from the totals of the log,
+    not from each request, so the blocks of turn one are the leading blocks of turn two."""
+    longer = WORDS + " and then some more text that only the second turn has " * 20
+    (alone,) = adapters.get("openai-log").read(_jsonl(
+        tmp_path, [_chat("a", 0, WORDS)], "one.jsonl"))
+    stats = TraceStats()
+    a, b = adapters.get("openai-log").read(_jsonl(tmp_path, [
+        _chat("a", 0, WORDS, count=900), _chat("b", 1, longer, count=1500)]), stats=stats)
+    scale = stats.prompt_text["tokens_per_stand_in_token"]
+    assert scale > 1 and len(alone.block_hashes) > 0
+    shared = 0
+    for x, y in zip(a.block_hashes, b.block_hashes, strict=False):
+        if x != y:
+            break
+        shared += 1
+    # All of turn one but its last, partly filled block.
+    assert shared >= len(a.block_hashes) - 1
+    # The lengths add up to what the log says, within the rounding of two requests.
+    assert abs(a.prompt_tokens + b.prompt_tokens - 2400) <= 2
+
+
+def test_a_count_that_agrees_with_the_text_changes_nothing(tmp_path):
+    (plain,) = adapters.get("openai-log").read(_jsonl(
+        tmp_path, [_chat("a", 0, WORDS)], "plain.jsonl"))
+    stats = TraceStats()
+    (same,) = adapters.get("openai-log").read(_jsonl(
+        tmp_path, [_chat("a", 0, WORDS, count=plain.prompt_tokens + 3)]), stats=stats)
+    assert (same.block_hashes, same.prompt_tokens) == (plain.block_hashes, plain.prompt_tokens)
+    assert stats.prompt_text["tokens_per_stand_in_token"] == 1.0
+
+
+def test_a_log_of_token_ids_has_no_text_statistics(tmp_path):
+    stats = TraceStats()
+    list(adapters.get("vllm-jsonl").read(_jsonl(tmp_path, [_vllm("a", 0)]), stats=stats))
+    assert "prompt_text" not in stats.as_dict()
+
+
+def test_tool_definitions_and_tool_calls_are_part_of_the_prompt(tmp_path):
+    """An agent's tools are most of its shared prefix, and the engine tokenizes them. Left out,
+    two requests with different tools would look alike, and the engine's count would be far above
+    what the text gives."""
+    search = [{"type": "function", "function": {"name": "search", "description": "find " * 80}}]
+    read = [{"type": "function", "function": {"name": "read", "description": "open " * 80}}]
+    none, with_search, again, with_read = adapters.get("openai-log").read(_jsonl(tmp_path, [
+        _chat("a", 0, "hello"), _chat("b", 1, "hello", tools=search),
+        _chat("c", 2, "hello", tools=search), _chat("d", 3, "hello", tools=read)]))
+    assert with_search.prompt_tokens > none.prompt_tokens + 50
+    assert with_search.block_hashes == again.block_hashes
+    assert with_search.block_hashes[0] != with_read.block_hashes[0]
+
+    call = {"id": "c1", "type": "function", "function": {"name": "search", "arguments": "x " * 60}}
+    base = {"created": 0, "usage": {"completion_tokens": 4}}
+    plain, called = adapters.get("openai-log").read(_jsonl(tmp_path, [
+        {**base, "id": "p", "messages": [{"role": "assistant", "content": None}]},
+        {**base, "id": "q", "created": 1,
+         "messages": [{"role": "assistant", "content": None, "tool_calls": [call]}]}], "c.jsonl"))
+    assert called.prompt_tokens > plain.prompt_tokens + 20
+
+
+@pytest.mark.parametrize("fmt", ["vllm-jsonl", "openai-log"])
+def test_a_prompt_that_is_a_list_is_token_ids_and_never_text(tmp_path, fmt):
+    """Token ids written as 12.0 were read as the text "[12.0, 13.0, ...]"."""
+    ids = list(range(1000, 1048))
+    stamp = {"vllm-jsonl": "timestamp", "openai-log": "created"}[fmt]
+    rows = [{stamp: 0, "id": "ints", "prompt": ids, "max_tokens": 4},
+            {stamp: 1, "id": "floats", "prompt": [float(t) for t in ids], "max_tokens": 4},
+            {stamp: 2, "id": "batch", "prompt": ["two prompts", "in one request"], "max_tokens": 4},
+            {stamp: 3, "id": "fraction", "prompt": [1.5, 2.5], "max_tokens": 4}]
+    stats = TraceStats()
+    a, b = adapters.get(fmt).read(_jsonl(tmp_path, rows), stats=stats)
+    assert (a.prompt_tokens, b.prompt_tokens) == (48, 48) and a.block_hashes == b.block_hashes
+    assert stats.skip_reasons == {"invalid_record": 2}
+    assert "prompt_text" not in stats.as_dict()
+
+
+def test_token_ids_win_over_a_count_that_disagrees_and_it_is_counted(tmp_path):
+    """A count of 800 beside 1,600 ids named blocks the prompt did not reach, and one of 3,200
+    added tokens that no block held."""
+    ids = list(range(1600))
+    rows = [{"request_id": "ok", "timestamp": 0, "prompt_token_ids": ids, "num_prompt_tokens": 1600,
+             "num_generated_tokens": 4},
+            {"request_id": "low", "timestamp": 1, "prompt_token_ids": ids, "num_prompt_tokens": 800,
+             "num_generated_tokens": 4},
+            {"request_id": "high", "timestamp": 2, "prompt_token_ids": ids,
+             "num_prompt_tokens": 3200, "num_generated_tokens": 4}]
+    stats = TraceStats()
+    out = list(adapters.get("vllm-jsonl").read(_jsonl(tmp_path, rows), stats=stats))
+    assert [r.prompt_tokens for r in out] == [1600, 1600, 1600]
+    assert all(len(r.block_hashes) == 100 for r in out)
+    assert stats.assumed == {"prompt_count_differs_from_token_ids": 2}
+
+
+def test_a_zero_among_epoch_times_is_skipped_and_does_not_stretch_the_trace(tmp_path):
+    """One `timestamp: 0` in a log of epoch seconds made the trace 56 years long, and the cost
+    per request a billion rupees."""
+    start = 1_780_000_000
+    rows = [_vllm("a", start), _vllm("lost", 0), _vllm("b", start + 5), _vllm("early", -3)]
+    stats = TraceStats()
+    out = list(adapters.get("vllm-jsonl").read(_jsonl(tmp_path, rows), stats=stats))
+    assert [(r.request_id, r.arrival_ts) for r in out] == [("a", 0.0), ("b", 5.0)]
+    assert stats.skip_reasons == {"timestamp_far_before_the_rest": 2}
+    # Times from any start keep their zero.
+    rows = [_vllm("a", 0), _vllm("b", 5)]
+    assert [r.arrival_ts for r in adapters.get("vllm-jsonl").read(
+        _jsonl(tmp_path, rows, "relative.jsonl"))] == [0.0, 5.0]
+
+
+def test_an_id_the_reader_made_up_is_not_counted_as_a_repeated_one(tmp_path):
+    """Line 1 has no id and gets r1. A request that is really called r1 is not a duplicate."""
+    rows = [_vllm("r1", 0), {k: v for k, v in _vllm("x", 1).items() if k != "request_id"},
+            _vllm("r1", 2)]
+    stats = TraceStats()
+    out = list(adapters.get("vllm-jsonl").read(_jsonl(tmp_path, rows), stats=stats))
+    assert len({r.request_id for r in out}) == 3
+    assert stats.renamed_duplicate_ids == 1  # only the log's own repeat
+
+
+def test_an_id_that_cannot_be_written_is_spelled_out(tmp_path):
+    line = ('{"request_id": "\\ud800", "session_id": "\\udfff", "timestamp": 0, '
+            '"prompt_token_ids": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], '
+            '"num_generated_tokens": 2}')
+    (request,) = adapters.get("vllm-jsonl").read(_jsonl(tmp_path, [line]))
+    assert (request.request_id, request.session_id) == ("\\ud800", "\\udfff")
+    json.dumps(request.request_id).encode("utf-8")
+
+
+# The generator.
+
+
+def _lines_as_sorted(workload):
+    """The lines `write_jsonl` wrote before it merged sessions: the whole trace, then sorted."""
+    ordered = sorted(workload._iter_with_tokens(), key=lambda pair: pair[0].arrival_ts)
+    return [json.dumps({"request_id": q.request_id, "timestamp": q.arrival_ts,
+                        "session_id": q.session_id, "num_prompt_tokens": q.prompt_tokens,
+                        "num_generated_tokens": q.output_tokens, "prompt_token_ids": ids}) + "\n"
+            for q, ids in ordered]
+
+
+@pytest.mark.parametrize("settings", [
+    {"n_sessions": 40, "turns_per_session": 5, "arrival_rate": 3.0, "seed": 4},
+    {"n_sessions": 12, "turns_per_session": 3, "arrival_rate": 0.2, "n_shared_prefixes": 4},
+    {"n_sessions": 9, "turns_per_session": 4, "arrival_rate": 50.0, "think_time_s": 0.0},
+])
+def test_a_trace_written_session_by_session_is_the_same_file(tmp_path, settings):
+    """Sessions overlap in time, so the file interleaves them. It is written by merging the
+    sessions, each in turn order, and holds one pending prompt per session in memory."""
+    workload = AgenticWorkload(**settings)
+    path = tmp_path / "t.jsonl"
+    workload.write_jsonl(str(path))
+    assert path.read_text().splitlines(keepends=True) == _lines_as_sorted(workload)
+
+
+def test_sessions_far_apart_share_nothing_they_were_not_given():
+    """Sessions s and s + 5,899 got the same leading private ids from the id mix."""
+    requests, report = AgenticWorkload(n_sessions=12_000, turns_per_session=1,
+                                       prefix_sharing_ratio=0.0, arrival_rate=50.0).generate()
+    first = {r.session_id: r.block_hashes[0] for r in requests}
+    assert len(set(first.values())) == 12_000
+    assert report["achieved_cross_session_sharing"] == 0.0
+
+
+def test_the_generator_refuses_a_trace_that_could_not_be_read_back(tmp_path):
+    with pytest.raises(ValueError, match="spans .* years"):
+        AgenticWorkload(n_sessions=200, arrival_rate=1e-9).write_jsonl(str(tmp_path / "t.jsonl"))
+    with pytest.raises(ValueError, match="think_time_s"):
+        AgenticWorkload(n_sessions=2, think_time_s=-1.0)

@@ -38,6 +38,7 @@ from .traces.schema import NormalizedRequest, TraceStats
 
 __all__ = [
     "DEFAULT_TPOT_SLO_MS",
+    "MAX_SEEDS",
     "ConfigError",
     "ProgressCallback",
     "ReplayOptions",
@@ -52,10 +53,17 @@ __all__ = [
     "replay",
     "resolve_policies",
     "takes_token_scale",
+    "traffic_summary",
 ]
 
 DEFAULT_TPOT_SLO_MS = 100.0
 """p95 time per output token allowed when the cost model sets none: MLPerf's pair for a 2 s TTFT."""
+
+MAX_SEEDS = 1000
+"""The most repeats of one run. Each repeat is a full simulation, so more is a typo."""
+
+MAX_GPU_PRICE_USD = 1e6
+"""The highest price of one GPU per hour that the option takes, as for the cost model's own."""
 
 MAX_REPLICA_COUNTS = 1024
 """The most replica counts one sweep may ask for, so that a typo cannot exhaust the memory."""
@@ -78,6 +86,13 @@ SPREAD_UNAVAILABLE = (
     "allow one replica more."
 )
 
+NOT_CALIBRATED_WARNING = (
+    "NOT CALIBRATED. This profile's timings were measured on a live engine, but its cache check "
+    "did not pass: the cache model does not predict that engine. Do not use the hit rates, nor a "
+    "replica count or a rupee figure, which depend on them. The profile's _source.check says "
+    "what differed. Check the block size and the engine version, and calibrate again."
+)
+
 ProgressCallback = Callable[[str, int, int], None]
 """Receives (stage, runs done, runs in the stage); stages are "sweep", "spread" and "edge"."""
 
@@ -98,7 +113,9 @@ class ReplayOptions:
     cost_model: str | None = None
     profile: str | None = None
     ttft_slo_ms: float | None = None
-    tpot_slo_ms: float = DEFAULT_TPOT_SLO_MS
+    # None keeps the cost model's per-token limit, or DEFAULT_TPOT_SLO_MS when it sets none. A
+    # number replaces the cost model's, and 0 turns the per-token half off.
+    tpot_slo_ms: float | None = None
     gpu_price_per_hour_usd: float | None = None
     edge_check: bool = True
     spread: bool = True
@@ -108,7 +125,7 @@ class ReplayOptions:
 
 @dataclass
 class ReplayReport:
-    """Everything a replay produced, in the shape `kvsim replay --format json` writes."""
+    """Everything a replay produced. `kvsim replay --format json` writes this and the notes."""
 
     trace: dict[str, Any]
     profile: dict[str, Any]
@@ -119,6 +136,7 @@ class ReplayReport:
     replica_spread_note: str | None
     edge: dict[str, Any] | None
     prompt_range: dict[str, Any] | None = None
+    targets: dict[str, Any] | None = None
 
     @property
     def calibrated(self) -> bool:
@@ -135,6 +153,7 @@ class ReplayReport:
             "replica_spread_note": self.replica_spread_note,
             "edge": self.edge,
             "prompt_range": self.prompt_range,
+            "targets": self.targets,
         }
 
 
@@ -211,17 +230,18 @@ def apply_overrides(
     cost: CostModel | None,
     *,
     ttft_slo_ms: float | None,
-    tpot_slo_ms: float,
+    tpot_slo_ms: float | None = None,
     gpu_price_per_hour_usd: float | None = None,
 ) -> tuple[CostModel | None, bool, bool]:
     """Apply the option-level SLO limits and GPU price to the cost model.
 
-    A first-token limit and a GPU price replace the cost model's. A per-token limit applies only
-    when the cost model sets none, and 0 leaves the per-token half off.
+    A limit or a price given as an option replaces the cost model's. For the per-token limit, 0
+    turns that half off, and None keeps the cost model's own limit, or `DEFAULT_TPOT_SLO_MS` when
+    it sets none. A GPU price is the price of one GPU, so it also sets one GPU per instance.
 
     Returns:
         The cost model, whether the first-token limit came from the options, and whether the
-        per-token limit did.
+        per-token limit did (the option, or the default that stands in for a missing one).
 
     Raises:
         ConfigError: a limit or the price is not a finite number in range, with or without a cost
@@ -229,9 +249,12 @@ def apply_overrides(
     """
     if ttft_slo_ms is not None and not _finite_above(ttft_slo_ms, 0):
         raise ConfigError("the first-token limit must be a positive number of milliseconds")
-    if gpu_price_per_hour_usd is not None and not _finite_above(gpu_price_per_hour_usd, 0):
-        raise ConfigError("the GPU price must be a positive number of US dollars per hour")
-    if not (math.isfinite(tpot_slo_ms) and tpot_slo_ms >= 0):
+    if gpu_price_per_hour_usd is not None and not (
+            _finite_above(gpu_price_per_hour_usd, 0)
+            and gpu_price_per_hour_usd <= MAX_GPU_PRICE_USD):
+        raise ConfigError("the GPU price must be a positive number of US dollars per hour, at "
+                          f"most {MAX_GPU_PRICE_USD:,.0f}")
+    if tpot_slo_ms is not None and not (math.isfinite(tpot_slo_ms) and tpot_slo_ms >= 0):
         raise ConfigError("the per-token limit must be 0 or a positive number of milliseconds")
     if cost is None:
         return None, False, False
@@ -239,17 +262,29 @@ def apply_overrides(
     if ttft_from_options:
         cost = dataclasses.replace(cost, ttft_p95_slo_ms=float(ttft_slo_ms))
     if gpu_price_per_hour_usd is not None:
-        cost = dataclasses.replace(cost, price_per_hour_usd=float(gpu_price_per_hour_usd))
-    tpot_from_options = cost.tpot_p95_slo_ms is None and tpot_slo_ms > 0
-    if tpot_from_options:
-        cost = dataclasses.replace(cost, tpot_p95_slo_ms=float(tpot_slo_ms))
+        cost = dataclasses.replace(cost, price_per_hour_usd=float(gpu_price_per_hour_usd),
+                                   gpus_per_instance=1)
+    if tpot_slo_ms is None:
+        tpot_from_options = cost.tpot_p95_slo_ms is None
+        if tpot_from_options:
+            cost = dataclasses.replace(cost, tpot_p95_slo_ms=DEFAULT_TPOT_SLO_MS)
+    else:
+        # An option that repeats the cost model's own limit changes nothing and is not named.
+        tpot_from_options = tpot_slo_ms > 0 and float(tpot_slo_ms) != cost.tpot_p95_slo_ms
+        cost = dataclasses.replace(cost, tpot_p95_slo_ms=float(tpot_slo_ms) or None)
     return cost, ttft_from_options, tpot_from_options
 
 
 def describe_slo(
-    cost: CostModel | None, *, ttft_from_options: bool = False, tpot_from_options: bool = False
+    cost: CostModel | None, *, ttft_from_options: bool = False, tpot_from_options: bool = False,
+    replaced_tpot_slo_ms: float | None = None,
 ) -> str | None:
-    """State the SLO that "meets SLO" was decided on, or None when there is no cost model."""
+    """State the SLO that "meets SLO" was decided on, or None when there is no cost model.
+
+    Args:
+        replaced_tpot_slo_ms: The cost model's own per-token limit, when an option replaced it or
+            turned it off.
+    """
     if cost is None:
         return None
     if cost.tpot_p95_slo_ms is None:
@@ -257,14 +292,23 @@ def describe_slo(
                     "output token is shown but not part of it (`--tpot-slo-ms 0`): read these "
                     "replica counts as a lower bound for anything that has to stream at a usable "
                     "speed.")
+        if replaced_tpot_slo_ms is not None:
+            sentence += (f" The cost model's own limit of {replaced_tpot_slo_ms:,.0f} ms per "
+                         "token was turned off by that option.")
     else:
         sentence = (f"SLO: p95 time to first token ≤ {cost.ttft_p95_slo_ms:,.0f} ms and p95 time "
                     f"per output token ≤ {cost.tpot_p95_slo_ms:,.0f} ms.")
     if ttft_from_options:
         sentence += " The first-token limit was set with `--ttft-slo-ms`."
-    if tpot_from_options:
+    if tpot_from_options and replaced_tpot_slo_ms is not None:
+        sentence += (" The per-token limit was set with `--tpot-slo-ms`. It replaces the cost "
+                     f"model's {replaced_tpot_slo_ms:,.0f} ms.")
+    elif tpot_from_options:
         sentence += (" The per-token limit is this command's (`--tpot-slo-ms`; 0 sizes on the "
                      "first token alone); the cost model sets none.")
+    if cost.gpus_per_instance > 1:
+        sentence += (f" Cost: one {cost.sku} instance holds {cost.gpus_per_instance} GPUs and is "
+                     "paid for whole, so the replica count is rounded up to whole instances.")
     return sentence
 
 
@@ -312,9 +356,38 @@ def read_trace(
         # A setting the reader cannot use, such as its token scale, or times that are not seconds.
         raise ConfigError(f"{where}: {exc}") from None
     if not trace:
-        raise ConfigError(f"no usable requests in {str(path)!r} ({stats.skipped_lines} line(s) "
-                          f"skipped: {stats.skip_reasons})")
-    return trace, stats.as_dict()
+        raise ConfigError(_nothing_usable(path, trace_format, stats))
+    info = stats.as_dict()
+    info["traffic"] = traffic_summary(trace)
+    return trace, info
+
+
+def _nothing_usable(path: str | Path, trace_format: str, stats: TraceStats) -> str:
+    """Why a file gave no request, in words: the reasons counted, and the format that was tried."""
+    if not stats.skipped_lines:
+        return f"no usable requests in {str(path)!r}: the file has no records"
+    reasons = ", ".join(f"{n:,} {reason}" for reason, n in sorted(stats.skip_reasons.items()))
+    others = ", ".join(name for name in sorted(adapters.REGISTRY) if name != trace_format)
+    return (f"no usable requests in {str(path)!r}: all {stats.skipped_lines:,} record(s) were "
+            f"skipped ({reasons}). It was read as a {trace_format} log. If it is another kind, "
+            f"choose it with --format-in ({others}).")
+
+
+def traffic_summary(trace: list[NormalizedRequest]) -> dict[str, Any]:
+    """What was read, in the terms a user can check against the log: sessions, span and tokens.
+
+    A unit error in the timestamps, one stray time, or a field that is not a session id each show
+    here before they show in the answer.
+    """
+    named = {r.session_id for r in trace if r.session_id is not None}
+    times = [r.arrival_ts for r in trace]
+    return {
+        "sessions": len(named),
+        "requests_without_session_id": sum(r.session_id is None for r in trace),
+        "duration_s": round(max(times) - min(times), 3),
+        "prompt_tokens": sum(r.prompt_tokens for r in trace),
+        "output_tokens": sum(r.output_tokens for r in trace),
+    }
 
 
 def check_fleet(replicas: int, profile: CostProfile) -> None:
@@ -335,12 +408,17 @@ def check_fleet(replicas: int, profile: CostProfile) -> None:
             "Use fewer replicas, or check the profile's kv_cache_blocks.")
 
 
-def check_fits(trace: list[NormalizedRequest], profile: CostProfile, trace_format: str) -> None:
+def check_fits(trace: list[NormalizedRequest], profile: CostProfile, trace_format: str,
+               info: dict[str, Any] | None = None) -> None:
     """Refuse a trace with a request that one replica of the profile can never hold.
 
     vLLM does not start when its longest context does not fit the KV cache, and the simulator
     stops at the first such request. Blocks are counted as the engine counts them: whole blocks
     for the prompt and the output, of a cache that keeps one block for itself.
+
+    Args:
+        info: The reader's statistics. When answer lengths were taken from `max_tokens`, the
+            message says so, because a large limit alone makes a request too long.
     """
     size = profile.block_size
     usable = profile.kv_cache_blocks - 1
@@ -350,12 +428,18 @@ def check_fits(trace: list[NormalizedRequest], profile: CostProfile, trace_forma
         return
     message = (f"{len(too_long):,} of {len(trace):,} requests "
                f"{'needs' if len(too_long) == 1 else 'need'} more KV cache than one replica of "
-               f"this profile holds. The longest needs {max(too_long):,} tokens, and a replica "
-               f"holds {usable * size:,}. vLLM would not start with a context this long on this "
-               "GPU. Use a profile measured with more KV cache")
+               f"this profile holds. The longest needs {max(too_long):,} tokens (prompt and "
+               f"answer), and a replica holds {usable * size:,}. vLLM would not start with a "
+               "context this long on this GPU. Use a profile measured with more KV cache")
     if takes_token_scale(trace_format):
         message += ", or read the trace with a smaller --token-scale"
-    raise ConfigError(message + ".")
+    message += "."
+    limits = ((info or {}).get("assumed") or {}).get("max_tokens_as_output_length")
+    if limits:
+        message += (f" {limits:,} requests have no answer length in the log, so their "
+                    "`max_tokens` limit was used as the length. A large limit alone can make a "
+                    "request too long: add the real answer lengths to the log.")
+    raise ConfigError(message)
 
 
 def replay(
@@ -372,15 +456,22 @@ def replay(
     options = options or ReplayOptions()
     names = resolve_policies(options.policies)
     replica_counts = parse_replicas(options.replicas)
-    if options.seeds < 1:
-        raise ConfigError("seeds must be at least 1")
+    if not 1 <= options.seeds <= MAX_SEEDS:
+        raise ConfigError(f"seeds must be from 1 to {MAX_SEEDS:,}: each is one more run of "
+                          "every policy and replica count")
     seeds = tuple(range(options.seeds))
+    from_file = load_cost_model(options.cost_model)
     cost, ttft_from_options, tpot_from_options = apply_overrides(
-        load_cost_model(options.cost_model),
+        from_file,
         ttft_slo_ms=options.ttft_slo_ms,
         tpot_slo_ms=options.tpot_slo_ms,
         gpu_price_per_hour_usd=options.gpu_price_per_hour_usd,
     )
+    # The cost model's own per-token limit, when the option replaced it or turned it off.
+    replaced_tpot = None
+    if (from_file is not None and options.tpot_slo_ms is not None
+            and from_file.tpot_p95_slo_ms not in (None, cost.tpot_p95_slo_ms)):
+        replaced_tpot = from_file.tpot_p95_slo_ms
     profile = load_profile(options.profile)
     if options.block_size != profile.block_size:
         raise ConfigError(f"block size {options.block_size} does not match the profile's block "
@@ -388,7 +479,8 @@ def replay(
     check_fleet(max(replica_counts), profile)
     trace, info = read_trace(trace_path, options.trace_format, options.block_size,
                              token_scale=options.token_scale)
-    check_fits(trace, profile, options.trace_format)
+    check_fits(trace, profile, options.trace_format, info)
+    policy_kwargs = policy_options(names, cost)
 
     points, _ = sweep(
         trace,
@@ -399,6 +491,7 @@ def replay(
         cost=cost,
         trace_info=info,
         on_run=_stage(progress, "sweep", len(names) * len(replica_counts) * len(seeds)),
+        policy_kwargs=policy_kwargs,
     )
     rec = recommend(points, **({"slo": cost.slo_label} if cost is not None else {}))
 
@@ -417,6 +510,7 @@ def replay(
                 trace_info=info,
                 on_run=_stage(progress, "spread",
                               len(replicates) * len(names) * len(replica_counts) * len(seeds)),
+                policy_kwargs=policy_kwargs,
             )
         else:
             spread_note = SPREAD_UNAVAILABLE
@@ -424,20 +518,53 @@ def replay(
     edge = None
     if cost is not None and rec.chosen is not None and rec.chosen.meets_slo and options.edge_check:
         edge = edge_check(trace, chosen=rec.chosen, seeds=seeds, profile=profile, cost=cost,
-                          trace_info=info, on_run=_stage(progress, "edge", len(seeds)))
+                          trace_info=info, on_run=_stage(progress, "edge", len(seeds)),
+                          policy_kwargs=policy_kwargs)
 
+    recommendation = rec.as_dict()
+    if not profile.calibrated and measured_on_an_engine(profile):
+        recommendation["WARNING"] = NOT_CALIBRATED_WARNING
     return ReplayReport(
         trace=info,
         profile=profile.provenance(),
         points=[p.as_dict() for p in points],
-        recommendation=rec.as_dict(),
+        recommendation=recommendation,
         slo=describe_slo(cost, ttft_from_options=ttft_from_options,
-                         tpot_from_options=tpot_from_options),
+                         tpot_from_options=tpot_from_options,
+                         replaced_tpot_slo_ms=replaced_tpot),
         replica_spread=spread,
         replica_spread_note=spread_note,
         edge=edge,
         prompt_range=prompt_range(trace, options.profile),
+        targets=targets(cost),
     )
+
+
+def policy_options(names: list[str], cost: CostModel | None) -> dict[str, dict[str, Any]]:
+    """Options that a policy takes from the run: its name, then the options.
+
+    `smetric-local` keeps a session on its replica while that replica meets a first-token
+    deadline. The deadline is the run's first-token target, so that a target of 500 ms is not
+    routed for one of 2 s. Without a cost model there is no target, and the policy keeps its own
+    2 s.
+    """
+    if cost is None or "smetric-local" not in names:
+        return {}
+    return {"smetric-local": {"ttft_slo_s": cost.ttft_p95_slo_ms / 1000.0}}
+
+
+def targets(cost: CostModel | None) -> dict[str, Any] | None:
+    """The limits and the prices that the report's answers were computed with."""
+    if cost is None:
+        return None
+    return {"ttft_p95_ms": cost.ttft_p95_slo_ms, "tpot_p95_ms": cost.tpot_p95_slo_ms,
+            "price_per_hour_usd": cost.price_per_hour_usd, "usd_to_inr": cost.usd_to_inr,
+            "gpus_per_instance": cost.gpus_per_instance, "sku": cost.sku}
+
+
+def measured_on_an_engine(profile: CostProfile) -> bool:
+    """Whether the profile names what it was measured on, as one from `kvsim calibrate` does."""
+    return bool(profile.engine_version or profile.gpu or profile.model)
 
 
 def prompt_range(trace: list[NormalizedRequest], profile: str | None) -> dict[str, Any] | None:

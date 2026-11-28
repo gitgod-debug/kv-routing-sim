@@ -13,13 +13,17 @@ from dataclasses import dataclass, field
 # was produced under, so two curves are only ever compared when they are actually comparable.
 SCHEMA_VERSION = 1
 
+# Seconds since the epoch stay below this until the year 5138. A larger time is in milliseconds
+# or finer, or is not a time. The readers refuse it, and the generator does not write it.
+LARGEST_SECONDS = 1e11
+
 
 @dataclass(slots=True, frozen=True)
 class NormalizedRequest:
     """One request, as every adapter must produce it.
 
-    The prompt is carried only as a chain of block hashes, with no token ids or text (ADR-002), so a
-    trace can be replayed without its prompt text entering the simulator or any output.
+    The prompt is carried only as a chain of block hashes, with no token ids or text, so a trace
+    can be replayed without its prompt text entering the simulator or any output.
     """
 
     request_id: str
@@ -40,8 +44,7 @@ class NormalizedRequest:
 class TraceStats:
     """What an adapter saw while reading, recorded in the results header.
 
-    Skipped lines are counted by reason, so a results file says how much of its input was dropped
-    (ADR-004).
+    Skipped lines are counted by reason, so a results file says how much of its input was dropped.
     """
 
     schema_version: int = SCHEMA_VERSION
@@ -54,8 +57,12 @@ class TraceStats:
     # replay of separately recorded sessions, how many run at once and how their starts are spread.
     scaling: dict[str, float] | None = None
     # What the reader had to assume, counted by kind: an answer length taken from the request's
-    # `max_tokens` limit, or a session id that repeated and was renamed.
+    # `max_tokens` limit, a session id that repeated and was renamed, or a token count that
+    # disagreed with the token ids beside it.
     assumed: dict[str, int] = field(default_factory=dict)
+    # For a log that gave prompts as text: how many, and how many real tokens one stand-in token
+    # was counted as, from the log's own token counts.
+    prompt_text: dict[str, float] | None = None
 
     def skip(self, reason: str) -> None:
         self.skipped_lines += 1
@@ -76,4 +83,6 @@ class TraceStats:
             out["scaling"] = dict(self.scaling)
         if self.assumed:
             out["assumed"] = dict(self.assumed)
+        if self.prompt_text is not None:
+            out["prompt_text"] = dict(self.prompt_text)
         return out

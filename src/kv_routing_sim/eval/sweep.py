@@ -31,20 +31,26 @@ def sweep(
     cost: CostModel | None = None,
     trace_info: dict[str, Any] | None = None,
     on_run: RunCallback | None = None,
+    policy_kwargs: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[Point], list[RunResult]]:
     """Run every (policy, replica count, seed) combination.
+
+    Args:
+        policy_kwargs: Options for a policy, by its name, such as
+            {"smetric-local": {"ttft_slo_s": 0.5}}.
 
     Returns:
         One point per (policy, replica count) cell, averaged over seeds, and every raw result.
     """
     results: list[RunResult] = []
     points: list[Point] = []
+    options = policy_kwargs or {}
     for policy in policies:
         for n in replica_counts:
             cell = []
             for seed in seeds:
                 cell.append(run(trace, policy=policy, n_replicas=n, seed=seed, profile=profile,
-                                trace_info=trace_info))
+                                trace_info=trace_info, policy_kwargs=options.get(policy)))
                 if on_run is not None:
                     on_run()
             results.extend(cell)

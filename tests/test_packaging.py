@@ -58,3 +58,19 @@ def test_replay_works_outside_a_clone(tmp_path, monkeypatch):
     payload = json.loads(out.read_text())
     assert payload["profile"]["calibrated"] is True
     assert payload["recommendation"]["recommended"]["inr_per_1k_requests"] is not None
+
+
+def test_the_version_the_command_prints_is_the_packages():
+    """`kvsim --version` prints `__version__`, which is written by hand next to pyproject.toml."""
+    import tomllib
+
+    import kv_routing_sim
+
+    project = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert kv_routing_sim.__version__ == project["version"]
+
+
+def test_the_source_package_leaves_the_tests_out():
+    """The tests read `artifacts/`, `configs/` and `scripts/`, which the package does not hold."""
+    manifest = (REPO / "MANIFEST.in").read_text(encoding="utf-8")
+    assert "prune tests" in manifest.splitlines()

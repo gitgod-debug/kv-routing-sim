@@ -2,7 +2,7 @@
 
 It behaves differently from the plain LRU of `block_trie.py` once the cache fills, which is the
 regime where routing matters. Each behaviour implements the vLLM source it cites, at the v0.30.0
-tag, and is not tuned against measurements (ADR-002):
+tag, and is not tuned against measurements:
 
     frees a finished request's blocks tail first        single_type_kv_cache_manager.py:580
     only blocks with ref_cnt 0 are evictable            block_pool.py `free_blocks`, `touch`
@@ -108,7 +108,7 @@ class VllmBlockPool:
         self._req_committed: dict[str, int] = {}
         self._req_chain: dict[str, list[int]] = {}
 
-        # Counters in tokens, as vLLM counts (ADR-008). Lookups by preempted requests are kept
+        # Counters in tokens, as vLLM counts. Lookups by preempted requests are kept
         # separate, as vllm/v1/metrics/stats.py `PrefixCacheStats.record` does, because the
         # Prometheus prefix-cache counters exclude them.
         self.queries = 0

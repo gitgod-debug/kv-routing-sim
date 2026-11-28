@@ -1,12 +1,16 @@
-"""The cost model, with every constant read from a cited config file (ADR-006).
+"""The cost model, with every constant read from a cited config file.
 
     rupees per 1k successful requests
-      = (replicas x price_per_hour_usd x usd_to_inr) / successful_requests_per_hour x 1000
+      = (instances x price_per_hour_usd x usd_to_inr) / successful_requests_per_hour x 1000
+
+A replica runs on one GPU, and an instance is paid for whole: `instances` is the replica count
+divided by `compute.gpus_per_instance`, rounded up. With one GPU per instance it is the replica
+count.
 
 A successful request is one within the SLO: its TTFT within `slo.ttft_p95_ms` and, when the optional
 `slo.tpot_p95_ms` is set, its time per output token within that. Serving more traffic by missing the
 SLO therefore does not lower the cost. A constant still marked `<TBD>` raises rather than defaulting
-to zero.
+to zero, and so does a field the model does not have: a mistyped name must not be ignored.
 """
 
 from __future__ import annotations
@@ -19,6 +23,20 @@ from typing import Any
 import yaml
 
 TBD = "<TBD>"
+
+# The fields of each section. `source`, `date` and `note` are for the reader. Any other name is
+# refused, so that `tpot_p95` for `tpot_p95_ms` cannot pass as a limit that was never applied.
+SECTION_FIELDS = {
+    "fx": ("usd_to_inr", "source", "date", "note"),
+    "compute": ("sku", "provider", "region", "gpus_per_instance", "price_per_hour_usd", "source",
+                "date", "note"),
+    "slo": ("ttft_p95_ms", "tpot_p95_ms", "source", "date", "note"),
+}
+SCHEMA_VERSION = 1
+# Upper limits, so that a typo cannot give an infinite cost: the product of the two stays finite.
+MAX_PRICE_PER_HOUR_USD = 1e6
+MAX_USD_TO_INR = 1e6
+MAX_GPUS_PER_INSTANCE = 1024
 
 
 class UnfilledCostModel(RuntimeError):
@@ -34,6 +52,8 @@ class CostModel:
     provenance: dict[str, Any]
     # The per-token half of the SLO, in ms; None leaves it out, so only TTFT is limited.
     tpot_p95_slo_ms: float | None = None
+    # GPUs in one instance of the SKU. The price is for the whole instance, a replica uses one GPU.
+    gpus_per_instance: int = 1
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> CostModel:
@@ -42,7 +62,9 @@ class CostModel:
         Raises:
             UnfilledCostModel: If any constant is still `<TBD>`.
             ValueError: If a constant is missing, not a finite number, or out of range: the price,
-                the exchange rate, the first-token limit and a per-token limit must be above 0.
+                the exchange rate, the first-token limit and a per-token limit must be above 0,
+                and the price and the rate have an upper limit. Also for a field name the model
+                does not have, and for a currency other than INR.
             yaml.YAMLError: If the file is not valid YAML.
         """
         if str(path) == "default":
@@ -56,27 +78,49 @@ class CostModel:
         if missing:
             raise UnfilledCostModel(
                 f"{path}: {len(missing)} constant(s) still {TBD} -> {missing}. "
-                "Every value needs a source and a date before any rupee figure is produced "
-                "(ADR-006). No defaults are supplied on purpose."
+                "Every value needs a source and a date before any rupee figure is produced. "
+                "No defaults are supplied on purpose."
             )
         if not isinstance(raw, dict) or not all(
-                isinstance(raw.get(s), dict) for s in ("fx", "compute", "slo")):
+                isinstance(raw.get(s), dict) for s in SECTION_FIELDS):
             raise ValueError("a cost model needs the sections fx, compute and slo")
+        for section, known in SECTION_FIELDS.items():
+            unknown = sorted(str(k) for k in raw[section] if k not in known)
+            if unknown:
+                raise ValueError(f"{section}.{unknown[0]} is not a field of a cost model. The "
+                                 f"fields of {section} are: {', '.join(known)}")
+        version = raw.get("schema_version", SCHEMA_VERSION)
+        if isinstance(version, bool) or version != SCHEMA_VERSION:
+            raise ValueError(f"schema_version must be {SCHEMA_VERSION}, got {version!r}")
+        currency = raw.get("currency", "INR")
+        if not isinstance(currency, str) or currency.strip().upper() != "INR":
+            raise ValueError(
+                f"currency must be INR, got {currency!r}. Every cost here is in rupees. For "
+                "another currency, put its rate to one US dollar in fx.usd_to_inr and read the "
+                "rupee figures as that currency")
+        gpus = raw["compute"].get("gpus_per_instance", 1)
+        if (isinstance(gpus, bool) or not isinstance(gpus, int)
+                or not 1 <= gpus <= MAX_GPUS_PER_INSTANCE):
+            raise ValueError("compute.gpus_per_instance must be a whole number from 1 to "
+                             f"{MAX_GPUS_PER_INSTANCE:,}, got {gpus!r}")
         model = cls(
             usd_to_inr=_number(raw["fx"], "usd_to_inr", "fx.usd_to_inr"),
             price_per_hour_usd=_number(raw["compute"], "price_per_hour_usd",
                                        "compute.price_per_hour_usd"),
-            sku=str(raw["compute"]["sku"]),
+            sku=str(_present(raw["compute"], "sku", "compute.sku")),
             ttft_p95_slo_ms=_number(raw["slo"], "ttft_p95_ms", "slo.ttft_p95_ms"),
             provenance=raw,
             tpot_p95_slo_ms=(None if raw["slo"].get("tpot_p95_ms") is None
                              else _number(raw["slo"], "tpot_p95_ms", "slo.tpot_p95_ms")),
+            gpus_per_instance=gpus,
         )
-        for name, value in (("fx.usd_to_inr", model.usd_to_inr),
-                            ("compute.price_per_hour_usd", model.price_per_hour_usd),
-                            ("slo.ttft_p95_ms", model.ttft_p95_slo_ms)):
-            if not (math.isfinite(value) and value > 0):
-                raise ValueError(f"{name} must be a number above 0, got {value}")
+        for name, value, most in (
+                ("fx.usd_to_inr", model.usd_to_inr, MAX_USD_TO_INR),
+                ("compute.price_per_hour_usd", model.price_per_hour_usd, MAX_PRICE_PER_HOUR_USD),
+                ("slo.ttft_p95_ms", model.ttft_p95_slo_ms, math.inf)):
+            if not (math.isfinite(value) and 0 < value <= most):
+                limit = "" if most == math.inf else f" and at most {most:,.0f}"
+                raise ValueError(f"{name} must be a number above 0{limit}, got {value}")
         tpot = model.tpot_p95_slo_ms
         if tpot is not None and not (math.isfinite(tpot) and tpot > 0):
             # 0 would be a limit nothing can meet. The option --tpot-slo-ms 0 means "no limit",
@@ -101,29 +145,49 @@ class CostModel:
             return False
         return self.tpot_p95_slo_ms is None or not p95_tpot_ms > self.tpot_p95_slo_ms
 
+    def instances(self, n_replicas: int) -> int:
+        """Whole instances that hold `n_replicas` replicas, one GPU each."""
+        return -(-n_replicas // self.gpus_per_instance)
+
     def inr_per_1k_requests(self, *, n_replicas: int, successful_requests_per_hour: float) -> float:
         if successful_requests_per_hour <= 0:
             return float("inf")  # served nothing; cost per unit of useful work is undefined
-        inr_per_hour = n_replicas * self.price_per_hour_usd * self.usd_to_inr
+        inr_per_hour = self.instances(n_replicas) * self.price_per_hour_usd * self.usd_to_inr
         return inr_per_hour / successful_requests_per_hour * 1000.0
+
+
+def _present(section: dict[str, Any], key: str, where: str) -> Any:
+    if section.get(key) is None:
+        raise ValueError(f"{where} is missing")
+    return section[key]
 
 
 def _number(section: dict[str, Any], key: str, where: str) -> float:
     """A number from the file. YAML reads `yes` as true, and float(True) would be 1.0."""
-    value = section[key]
+    value = _present(section, key, where)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{where} must be a number, got {value!r}")
     return float(value)
 
 
-def _find_tbd(node: Any, path: str = "") -> list[str]:
+def _find_tbd(node: Any, path: str = "", seen: set[int] | None = None) -> list[str]:
+    """Paths of the values still marked `<TBD>`.
+
+    Each list and mapping is visited once. YAML aliases let a small file name one node many
+    times, and walking every path to it would not end.
+    """
+    seen = set() if seen is None else seen
     out: list[str] = []
+    if isinstance(node, (dict, list)):
+        if id(node) in seen:
+            return out
+        seen.add(id(node))
     if isinstance(node, dict):
         for k, v in node.items():
-            out.extend(_find_tbd(v, f"{path}.{k}" if path else str(k)))
+            out.extend(_find_tbd(v, f"{path}.{k}" if path else str(k), seen))
     elif isinstance(node, list):
         for i, v in enumerate(node):
-            out.extend(_find_tbd(v, f"{path}[{i}]"))
+            out.extend(_find_tbd(v, f"{path}[{i}]", seen))
     elif isinstance(node, str) and node.strip() == TBD:
         out.append(path)
     return out

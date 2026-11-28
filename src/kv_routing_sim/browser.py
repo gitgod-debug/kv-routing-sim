@@ -19,6 +19,8 @@ from .traces.generator import AgenticWorkload
 
 SHIPPED_PROFILE = "t4-qwen3-4b-vllm0.30.0-ctx"
 GENERATED_TRACE = "generated.jsonl"
+# What a setting is when the page does not send it: the page's own starting values.
+DEFAULTS = {"sessions": 100, "turns": 4, "rate": 0.5, "seeds": 3}
 
 
 def run(
@@ -73,10 +75,10 @@ def reproduce_command(settings: dict[str, Any]) -> str:
     lines = []
     if traffic.get("source", "generate") == "generate":
         generate = ["kvsim", "generate", "--out", GENERATED_TRACE,
-                    "--sessions", str(traffic.get("sessions", 100)),
-                    "--turns", str(traffic.get("turns", 6)),
+                    "--sessions", str(traffic.get("sessions", DEFAULTS["sessions"])),
+                    "--turns", str(traffic.get("turns", DEFAULTS["turns"])),
                     "--sharing", str(traffic.get("sharing", 0.6)),
-                    "--rate", str(traffic.get("rate", 0.25)),
+                    "--rate", str(traffic.get("rate", DEFAULTS["rate"])),
                     "--seed", str(traffic.get("seed", 0))]
         if int(traffic.get("system_prompts", 1)) != 1:
             generate += ["--system-prompts", str(traffic["system_prompts"])]
@@ -95,7 +97,7 @@ def reproduce_command(settings: dict[str, Any]) -> str:
     replay_args += ["--cost-model", "default",
                     "--policies", str(settings.get("policies", "all")),
                     "--replicas", str(settings.get("replicas", "1-8")),
-                    "--seeds", str(settings.get("seeds", 5))]
+                    "--seeds", str(settings.get("seeds", DEFAULTS["seeds"]))]
     if settings.get("ttft_slo_ms") is not None:
         replay_args += ["--ttft-slo-ms", str(settings["ttft_slo_ms"])]
     replay_args += ["--tpot-slo-ms", str(settings.get("tpot_slo_ms", 100))]
@@ -120,10 +122,11 @@ def _prepare_traffic(traffic: dict[str, Any],
             raise ConfigError("choose a trace file")
         return Path(traffic["path"]), traffic.get("format", "vllm-jsonl"), None
     params = {
-        "n_sessions": _whole(traffic.get("sessions", 100), "sessions", least=1),
-        "turns_per_session": _whole(traffic.get("turns", 6), "turns per session", least=1),
+        "n_sessions": _whole(traffic.get("sessions", DEFAULTS["sessions"]), "sessions", least=1),
+        "turns_per_session": _whole(traffic.get("turns", DEFAULTS["turns"]), "turns per session",
+                                   least=1),
         "prefix_sharing_ratio": _number(traffic.get("sharing", 0.6), "sharing"),
-        "arrival_rate": _number(traffic.get("rate", 0.25), "arrival rate"),
+        "arrival_rate": _number(traffic.get("rate", DEFAULTS["rate"]), "arrival rate"),
         "seed": _whole(traffic.get("seed", 0), "seed", least=0),
         "n_shared_prefixes": _whole(traffic.get("system_prompts", 1), "system prompts", least=1),
     }
@@ -149,7 +152,7 @@ def _replay_options(settings: dict[str, Any], trace_format: str) -> ReplayOption
     return ReplayOptions(
         policies=str(settings.get("policies", "all")),
         replicas=str(settings.get("replicas", "1-8")),
-        seeds=_whole(settings.get("seeds", 5), "seeds", least=1),
+        seeds=_whole(settings.get("seeds", DEFAULTS["seeds"]), "seeds", least=1),
         trace_format=trace_format,
         cost_model="default",
         profile=profile_spec,

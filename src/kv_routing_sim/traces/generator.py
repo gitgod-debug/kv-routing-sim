@@ -8,6 +8,8 @@ depends on how sessions run, so `generate()` measures and reports it.
 
 from __future__ import annotations
 
+import heapq
+import json
 import math
 import random
 from collections.abc import Iterator
@@ -18,7 +20,7 @@ from .hashing import (
     cross_session_sharing_ratio,
     sharing_ratio,
 )
-from .schema import NormalizedRequest
+from .schema import LARGEST_SECONDS, NormalizedRequest
 
 # Token-id namespaces, kept disjoint so a shared token can never collide with a private one and
 # create sharing the workload does not have.
@@ -36,11 +38,17 @@ MIN_ARRIVAL_RATE = 1e-9  # one session in thirty years; below it, arrival times 
 # (1/99,000)^16 per pair of blocks.
 ENGINE_SAFE_IDS = (1000, 100_000)
 _MIX_MUL, _MIX_ADD, _MASK64 = 0x9E3779B97F4A7C15, 0x632BE59BD9B4E019, 0xFFFFFFFFFFFFFFFF
+# The mix nearly repeats after this many sessions: sessions s and s + 5,899 would get the same
+# leading private ids, which is sharing the workload does not have. Each group of 5,899 sessions
+# therefore adds its own constant. The first group adds none, so traces up to that size are the
+# ones every stored result was made with.
+_MIX_NEAR_PERIOD = 5_899
+_MIX_GROUP_ADD = 0xD1B54A32D192ED03
 
 
-def _to_engine_id(raw: int, low: int, high: int) -> int:
+def _to_engine_id(raw: int, low: int, high: int, group: int = 0) -> int:
     # A fixed 64-bit multiplicative mix: deterministic across processes, platforms and versions.
-    return low + ((raw * _MIX_MUL + _MIX_ADD) & _MASK64) % (high - low)
+    return low + ((raw * _MIX_MUL + _MIX_ADD + group * _MIX_GROUP_ADD) & _MASK64) % (high - low)
 
 
 class AgenticWorkload:
@@ -86,6 +94,11 @@ class AgenticWorkload:
             )
         if prefix_zipf_s < 0:
             raise ValueError(f"prefix_zipf_s must be >= 0, got {prefix_zipf_s}")
+        # A session's turns are written in turn order, which is time order only if the gap
+        # between two turns is not negative.
+        if not (math.isfinite(think_time_s) and think_time_s >= 0):
+            raise ValueError(f"think_time_s must be a finite number of at least 0, "
+                             f"got {think_time_s}")
 
         self.n_sessions = n_sessions
         self.turns_per_session = turns_per_session
@@ -101,6 +114,7 @@ class AgenticWorkload:
         self.token_id_range = token_id_range
         self.n_shared_prefixes = n_shared_prefixes
         self.prefix_zipf_s = prefix_zipf_s
+        self._assignment: list[int] | None = None
         self.shared_prefix_tokens = self._solve_shared_tokens()
         if self.shared_prefix_tokens >= _PREFIX_STRIDE:
             raise ValueError(
@@ -187,72 +201,104 @@ class AgenticWorkload:
     def write_jsonl(self, path: str) -> dict[str, object]:
         """Write the trace as vLLM-style JSONL with the real token ids.
 
-        `NormalizedRequest` drops token ids (ADR-002), so writing a trace regenerates them from the
-        same loop. They are what a live engine will be sent, so they are engine-safe by default
-        (`token_id_range`).
-        """
-        import json
+        `NormalizedRequest` drops token ids, so writing a trace regenerates them from the same
+        loop. They are what a live engine will be sent, so they are engine-safe by default
+        (`token_id_range`). Requests are written as they are generated, one session's next turn at
+        a time, so the memory needed is one prompt for each session and not the whole trace.
 
+        Raises:
+            ValueError: the arrival rate spreads the sessions over so many years that the
+                timestamps would be read back as milliseconds.
+        """
         _, report = self.generate()
-        ordered = sorted(self._iter_with_tokens(), key=lambda pair: pair[0].arrival_ts)
-        lines = [
-            json.dumps(
-                {
+        if float(report["trace_duration_s"]) >= LARGEST_SECONDS:
+            years = float(report["trace_duration_s"]) / 31_557_600
+            raise ValueError(
+                f"at this arrival rate the trace spans {years:,.0f} years, and timestamps that "
+                "large are refused when the trace is read. Use a higher rate or fewer sessions.")
+        with open(path, "w", encoding="utf-8") as fh:
+            # A generator, so that a line is written before the next request is built.
+            fh.writelines(
+                json.dumps({
                     "request_id": req.request_id,
                     "timestamp": req.arrival_ts,
                     "session_id": req.session_id,
                     "num_prompt_tokens": req.prompt_tokens,
                     "num_generated_tokens": req.output_tokens,
                     "prompt_token_ids": ids,
-                }
+                }) + "\n"
+                for req, ids in self.iter_with_tokens()
             )
-            + "\n"
-            for req, ids in ordered
-        ]
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.writelines(lines)
         return report
 
     def iter_with_tokens(self) -> Iterator[tuple[NormalizedRequest, list[int]]]:
-        """Return every request with the token ids an engine must be sent, in arrival order."""
-        return iter(sorted(self._iter_with_tokens(), key=lambda pair: pair[0].arrival_ts))
+        """Return every request with the token ids an engine must be sent, in arrival order.
+
+        A session's turns come in time order, so the sessions are merged, not sorted: the order
+        is that of a stable sort of the whole trace by arrival time, with one pending request per
+        session in memory.
+        """
+        starts = self._session_starts()
+        return heapq.merge(*(self._session(s, start) for s, start in enumerate(starts)),
+                           key=lambda pair: pair[0].arrival_ts)
+
+    def _session_starts(self) -> list[float]:
+        """When each session starts. Poisson arrivals: exponential gaps between the starts."""
+        rng = random.Random(self.seed)
+        starts, clock = [], 0.0
+        for _ in range(self.n_sessions):
+            clock += rng.expovariate(self.arrival_rate)
+            starts.append(clock)
+        return starts
+
+    def _session(self, s: int, start: float) -> Iterator[tuple[NormalizedRequest, list[int]]]:
+        """One session's requests in turn order, each with its token ids."""
+        shared = self._shared_tokens(self.prefix_assignment_of(s))
+        remap = self.token_id_range
+        group = s // _MIX_NEAR_PERIOD
+        session_id = f"s{s}"
+        ctx_base = _SESSION_BASE + s * 100_000
+        private = [ctx_base + i for i in range(self.session_context_tokens)]
+        history: list[int] = []
+        for turn in range(self.turns_per_session):
+            turn_base = _TURN_BASE + s * 100_000 + turn * 1_000
+            user = [turn_base + i for i in range(self.user_turn_tokens)]
+            # Turn N's full prompt is a prefix of turn N+1's.
+            raw = shared + private + history + user
+            if not remap:
+                ids = raw
+            elif group:
+                # Only the session's own ids take the group's constant: the shared prefix must
+                # stay the same for every session that sends it.
+                ids = [_to_engine_id(x, *remap, group if x >= _SESSION_BASE else 0) for x in raw]
+            else:
+                ids = [_to_engine_id(x, *remap) for x in raw]
+            yield (
+                NormalizedRequest(
+                    request_id=f"{session_id}-t{turn}",
+                    arrival_ts=round(start + turn * self.think_time_s, 6),
+                    block_hashes=chain_hashes(ids, self.block_size),
+                    prompt_tokens=len(ids),
+                    output_tokens=self.output_tokens,
+                    session_id=session_id,
+                ),
+                ids,
+            )
+            # What the assistant said becomes part of the next turn's prompt.
+            history = history + user + [
+                turn_base + 500 + i for i in range(self.assistant_turn_tokens)
+            ]
+
+    def prefix_assignment_of(self, s: int) -> int:
+        """Which shared prefix session `s` sends."""
+        if self._assignment is None:
+            self._assignment = self.prefix_assignment()
+        return self._assignment[s]
 
     def _iter_with_tokens(self) -> Iterator[tuple[NormalizedRequest, list[int]]]:
-        """The generation loop; every other view of the trace derives from it."""
-        rng = random.Random(self.seed)
-        prefixes = [self._shared_tokens(k) for k in range(self.n_shared_prefixes)]
-        assignment = self.prefix_assignment()
-        remap = self.token_id_range
-        clock = 0.0
-        for s in range(self.n_sessions):
-            # Poisson arrivals: exponential gaps between session starts.
-            clock += rng.expovariate(self.arrival_rate)
-            shared = prefixes[assignment[s]]
-            session_id = f"s{s}"
-            ctx_base = _SESSION_BASE + s * 100_000
-            private = [ctx_base + i for i in range(self.session_context_tokens)]
-            history: list[int] = []
-            for turn in range(self.turns_per_session):
-                turn_base = _TURN_BASE + s * 100_000 + turn * 1_000
-                user = [turn_base + i for i in range(self.user_turn_tokens)]
-                # Turn N's full prompt is a prefix of turn N+1's.
-                raw = shared + private + history + user
-                ids = [_to_engine_id(x, *remap) for x in raw] if remap else raw
-                yield (
-                    NormalizedRequest(
-                        request_id=f"{session_id}-t{turn}",
-                        arrival_ts=round(clock + turn * self.think_time_s, 6),
-                        block_hashes=chain_hashes(ids, self.block_size),
-                        prompt_tokens=len(ids),
-                        output_tokens=self.output_tokens,
-                        session_id=session_id,
-                    ),
-                    ids,
-                )
-                # What the assistant said becomes part of the next turn's prompt.
-                history = history + user + [
-                    turn_base + 500 + i for i in range(self.assistant_turn_tokens)
-                ]
+        """The generation loop, session by session. Every other view of the trace comes from it."""
+        for s, start in enumerate(self._session_starts()):
+            yield from self._session(s, start)
 
     def _iter_requests(self) -> Iterator[NormalizedRequest]:
         for req, _ in self._iter_with_tokens():

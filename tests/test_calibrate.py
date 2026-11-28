@@ -321,7 +321,7 @@ def test_probe_reads_what_a_real_vllm_0_30_served():
 def test_a_check_with_no_hit_on_the_engine_is_reported_not_crashed(mock_url, tmp_path,
                                                                     monkeypatch, capsys):
     """One check request on a cold cache hits nothing, so the hit-rate error is not defined. The
-    summary says so, and the command writes the profile, not calibrated, and exits with 1."""
+    summary says so, and the command writes the profile, not calibrated, and exits with 3."""
     lines = []
     profile, ok = calibrate(Engine(mock_url, poll_s=0.05), model="mock",
                             **{**SMALL, "check_sessions": 1, "check_turns": 1}, log=lines.append)
@@ -331,10 +331,191 @@ def test_a_check_with_no_hit_on_the_engine_is_reported_not_crashed(mock_url, tmp
                for line in lines)
 
     from kv_routing_sim.calib import calibrate as lib
-    from kv_routing_sim.cli import main
+    from kv_routing_sim.cli import EXIT_NOT_CALIBRATED, main
 
     monkeypatch.setattr(lib, "calibrate", lambda *a, **k: (profile, False))
     out = tmp_path / "mine.json"
-    assert main(["calibrate", "--engine", mock_url, "--out", str(out)]) == 1
+    assert main(["calibrate", "--engine", mock_url, "--out", str(out)]) == EXIT_NOT_CALIBRATED == 3
     assert "the engine reported no prefix-cache hit during the check" in capsys.readouterr().err
     assert json.loads(out.read_text())["calibrated"] is False
+
+
+# A third review, after release 0.2.0, with a stand-in engine that keeps its cache between runs.
+
+
+@pytest.fixture(scope="module")
+def keeps_cache_url():
+    """A mock engine with a large cache and no way to reset it, as a production vLLM is."""
+    spec = importlib.util.spec_from_file_location("phase3_dryrun",
+                                                  REPO / "scripts" / "phase3_dryrun.py")
+    dryrun = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dryrun)
+    engine = dryrun.MockEngine(num_blocks=16_000, block_size=16, max_num_seqs=64)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), dryrun._handler(engine, True, 16_000))
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+    server.server_close()
+
+
+def test_a_second_run_never_times_prompts_the_engine_already_holds(keeps_cache_url):
+    """Every run used seed 0, so a second run sent the first run's prompts again. An engine that
+    still held them answered at once, and the prefill cost per token was fitted to 0. A run now
+    draws its own seed, and a prompt that should be cold and is not stops the run."""
+    engine = Engine(keeps_cache_url, poll_s=0.05)
+    first, ok = calibrate(engine, model="mock", seed=7, **SMALL, **QUIET)
+    assert ok and first["_source"]["seed"] == 7
+    with pytest.raises(CalibrationError) as caught:
+        calibrate(engine, model="mock", seed=7, **SMALL, **QUIET)
+    assert "cached tokens for 64 cold tokens, which are random and were never sent in this " \
+        "run" in str(caught.value)
+    assert "run again without --seed" in str(caught.value)
+    # No seed given: a new one is drawn, recorded, and the run is exact again on the same engine.
+    lines = []
+    again, ok = calibrate(engine, model="mock", **SMALL, log=lines.append)
+    assert ok and again["calibration_error"] == 0.0
+    assert again["_source"]["seed"] != 7
+    assert any(line == f"seed     {again['_source']['seed']} (drawn for this run)"
+               for line in lines)
+    assert again["prefill_per_token_s"] == pytest.approx(2e-5, rel=0.5)
+
+
+class _Warm(_Silent):
+    """Reports no cached tokens per request, but its hit counter moves on every prompt."""
+
+    def metrics(self):
+        hits = float(sum(self.sent))
+        return (f'vllm:prefix_cache_queries_total{{engine="0"}} {hits}\n'
+                f'vllm:prefix_cache_hits_total{{engine="0"}} {hits}\n')
+
+
+def test_the_engines_hit_counter_also_shows_a_prompt_that_is_not_cold():
+    info = EngineInfo("http://silent", "m", "0", kv_cache_blocks=4000, block_size=16,
+                      max_num_seqs=8, max_model_len=1024)
+    args = {"lengths": (64, 128), "reps": 1, "token_range": (1000, 2000)}
+    with pytest.raises(CalibrationError, match="found 192 cached tokens for the cold prompts"):
+        measure_prefill(_Warm(), info, random.Random(0), cold_check=True, **args)
+    assert len(measure_prefill(_Silent(), info, random.Random(0), **args)) == 2
+
+
+def test_a_cache_too_small_for_the_check_is_refused_before_any_timing(monkeypatch):
+    """It was refused after every timing run, minutes in."""
+    from kv_routing_sim.calib import calibrate as lib
+
+    info_line = ('vllm:cache_config_info{block_size="16",num_gpu_blocks="300"} 1.0\n')
+    engine = _Canned(_answers(PREFIX + info_line))
+
+    def timed(*args, **kwargs):
+        raise AssertionError("a timing request was sent")
+
+    monkeypatch.setattr(lib, "measure_prefill", timed)
+    with pytest.raises(CalibrationError, match="the check needs ~.* blocks, more than half"):
+        calibrate(engine, **QUIET)
+
+
+def test_decode_cells_need_ten_tokens():
+    """With fewer, the timing indexed past the tokens it had: an IndexError or a division by 0."""
+    info_line = ('vllm:cache_config_info{block_size="16",num_gpu_blocks="4000"} 1.0\n')
+    with pytest.raises(CalibrationError, match="decode_tokens must be at least 10"):
+        calibrate(_Canned(_answers(PREFIX + info_line)), decode_tokens=9, **QUIET)
+
+
+def test_an_address_may_end_in_the_v1_of_the_api(mock_url):
+    """An OpenAI client's base URL ends in /v1, and /health is not served there."""
+    assert Engine(mock_url + "/v1").base == Engine(mock_url + "/v1/").base == mock_url
+    assert probe(Engine(mock_url + "/v1"), model="mock").kv_cache_blocks == 4000
+
+
+def test_a_stream_that_ends_early_is_an_error_message(tmp_path):
+    """The engine closes the connection mid-answer: http.client.IncompleteRead, not a traceback."""
+    from http.server import BaseHTTPRequestHandler
+
+    class Cut(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            data = b'data: {"choices": [{"text": "a"}]}\n\n'
+            self.wfile.write(f"{len(data):X}\r\n".encode() + data + b"\r\n")
+            self.wfile.write(b"FF\r\ncut")  # a chunk of 255 bytes is announced, 3 arrive
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Cut)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        rec = Engine(f"http://127.0.0.1:{server.server_address[1]}").stream("m", [1, 2, 3], 4)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert rec["error"] and "IncompleteRead" in rec["error"]
+
+
+def test_a_value_the_engine_does_not_report_is_unknown_not_its_default(monkeypatch, capsys):
+    """`kvsim profiles --engine` printed "max_num_seqs 256 same" for an engine that never said."""
+    from kv_routing_sim.calib import calibrate as lib
+    from kv_routing_sim.cli import main
+
+    info_line = ('vllm:cache_config_info{block_size="16",num_gpu_blocks="1537"} 1.0\n')
+    read = probe(_Canned(_answers(PREFIX + info_line)))
+    assert read.assumed == ["max_num_seqs"] and read.max_num_seqs == 256
+    monkeypatch.setattr(lib, "probe", lambda *a, **k: read)
+    assert main(["profiles", "--engine", "http://localhost:1", "--gpu", "Tesla T4"]) == 0
+    out, err = capsys.readouterr()
+    assert "max_num_seqs    not given; measured on 256" in out
+    assert "block size      16  same" in out
+    assert "note: the engine does not report max_num_seqs. Give it with --max-num-seqs." in err
+    assert main(["profiles", "--engine", "http://localhost:1", "--gpu", "Tesla T4",
+                 "--max-num-seqs", "256"]) == 0
+    out, err = capsys.readouterr()
+    assert "max_num_seqs    256  same" in out and "note:" not in err
+
+
+def test_a_run_that_failed_its_check_does_not_replace_a_profile_that_passed(mock_url, tmp_path,
+                                                                            monkeypatch, capsys):
+    from kv_routing_sim.calib import calibrate as lib
+    from kv_routing_sim.cli import EXIT_NOT_CALIBRATED, main
+
+    good, ok = calibrate(Engine(mock_url, poll_s=0.05), model="mock", **SMALL, **QUIET)
+    assert ok
+    out = tmp_path / "mine.json"
+    out.write_text(json.dumps(good))
+    bad = {**good, "calibrated": False, "calibration_error": 0.2}
+    monkeypatch.setattr(lib, "calibrate", lambda *a, **k: (bad, False))
+    assert main(["calibrate", "--engine", mock_url, "--out", str(out)]) == EXIT_NOT_CALIBRATED
+    err = capsys.readouterr().err
+    assert json.loads(out.read_text())["calibrated"] is True
+    other = tmp_path / "mine.not-calibrated.json"
+    assert json.loads(other.read_text())["calibrated"] is False
+    assert f"{out} holds a calibrated profile and was left as it is" in err
+    assert f"wrote {other} — not calibrated" in err
+    # With nothing calibrated in its place, the profile is written where it was asked for.
+    out.unlink()
+    assert main(["calibrate", "--engine", mock_url, "--out", str(out)]) == EXIT_NOT_CALIBRATED
+    assert json.loads(out.read_text())["calibrated"] is False
+
+
+def test_the_command_checks_its_options_and_takes_no_cached_prefix(mock_url, tmp_path, capsys):
+    from kv_routing_sim.cli import main
+
+    out = tmp_path / "mine.json"
+    with pytest.raises(SystemExit, match="--decode-tokens must be at least 10"):
+        main(["calibrate", "--engine", mock_url, "--out", str(out), "--decode-tokens", "9"])
+    with pytest.raises(SystemExit, match="--seed must be at least 0"):
+        main(["calibrate", "--engine", mock_url, "--out", str(out), "--seed", "-1"])
+    with pytest.raises(SystemExit, match="--prefill-new must be whole numbers of at least 1"):
+        main(["calibrate", "--engine", mock_url, "--out", str(out), "--prefill-new", "0"])
+    # The help says that 0 means no cached prefix, and the command refused it.
+    assert main(["calibrate", "--engine", mock_url + "/v1", "--out", str(out), "--model", "mock",
+                 "--prefill-cached", "0", "--prefill-lengths", "64,256,1024,2048", "--reps", "2",
+                 "--decode-batches", "1,2,4,8", "--decode-contexts", "32,1024",
+                 "--decode-tokens", "32", "--check-sessions", "8"]) == 0
+    capsys.readouterr()
+    profile = json.loads(out.read_text())
+    assert profile["calibrated"] is True
+    points = profile["_source"]["prefill_points"]
+    assert points and all(p["uncached_tokens"] == p["prompt_tokens"] for p in points)

@@ -18,7 +18,7 @@ from .block_pool import max_hit_blocks
 class BlockCache:
     """A single replica's prefix cache: LRU over a bounded pool of blocks.
 
-    `queries` and `hits` count tokens, as vLLM's prefix-cache counters do (ADR-008). `queries` is
+    `queries` and `hits` count tokens, as vLLM's prefix-cache counters do. `queries` is
     every prompt token, including a partial trailing block, while `hits` can only be full blocks, so
     a 513-token prompt whose 32 full blocks are all cached scores 512/513, not 1.0. `queries_blocks`
     and `hits_blocks` are internal; comparisons with the engine use the token counters.

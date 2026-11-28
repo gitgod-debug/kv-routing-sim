@@ -1,7 +1,7 @@
 """Turn sweep points and an SLO into one policy, one replica count and a cost delta.
 
 A recommendation from an uncalibrated profile carries a warning that its latency and rupee figures
-are not predictions (ADR-010); only a calibrated profile supports absolute figures.
+are not predictions; only a calibrated profile supports absolute figures.
 """
 
 from __future__ import annotations

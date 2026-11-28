@@ -11,7 +11,7 @@ REGISTRY = {"vllm-jsonl": vllm_jsonl, "openai-log": openai_log, "mooncake": moon
 
 
 def get(name: str):
-    """Look up an adapter by name; an unknown name raises ValueError (ADR-004)."""
+    """Look up an adapter by name; an unknown name raises ValueError."""
     try:
         return REGISTRY[name]
     except KeyError:

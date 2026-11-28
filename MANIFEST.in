@@ -1,0 +1,3 @@
+# The tests check the results stored in this repository, so they run from a clone and not from
+# the source package, which has no artifacts/, configs/ or scripts/.
+prune tests

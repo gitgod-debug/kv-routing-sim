@@ -170,3 +170,51 @@ def test_the_firmness_line_does_not_call_a_missed_target_a_firm_count():
     row = {"pooled": None, "repeats": [None, None, None], "min": None, "max": None, "firm": True}
     line = report._firmness_line(row, {"repeats": 3, "swept_up_to": 4})
     assert "not met on up to 4 replicas" in line and "same count" not in line
+
+
+# A third review, after release 0.2.0: sentences that read wrongly.
+
+
+def test_a_count_that_one_repeat_does_not_reach_is_not_written_as_a_range_of_replicas():
+    """It read "How firm: 4 to not met on 4 replicas"."""
+    from kv_routing_sim.report import _firmness_line
+
+    spread = {"repeats": 3, "swept_up_to": 4}
+    row = {"pooled": 4, "repeats": [4, None, 4], "min": 4, "max": None, "firm": False}
+    assert _firmness_line(row, spread) == (
+        "How firm: not firm. Across the calibration's 3 repeats taken alone, the count runs from "
+        "4 to more than the 4 replicas swept: on at least one repeat the target is not met at "
+        "all. Sweep more replicas before sizing.")
+    row = {"pooled": 3, "repeats": [3, 4, 3], "min": 3, "max": 4, "firm": False}
+    assert _firmness_line(row, spread).startswith("How firm: 3 to 4 replicas across")
+
+
+def test_the_edge_line_shows_which_side_of_the_limit_a_latency_is():
+    """92.756 and 99.724 ms were printed as "93 to 100 ms" under a limit of 100 ms, with the
+    words "no longer meets the SLO". The figures are means over the seeds, and one seed is over."""
+    from kv_routing_sim.report import _edge_line
+
+    edge = {"slowdown": 1.05, "knee_factor": 1.5, "verdict": "edge",
+            "p95_ttft_ms": [644.2, 708.4], "p95_tpot_ms": [92.756, 99.724],
+            "ttft_factor": 1.1, "tpot_factor": 1.075}
+    assert _edge_line(edge) == (
+        "At the edge: with timings 5% slower this configuration no longer meets the SLO on every "
+        "seed (p95 TTFT 644.2 to 708.4 ms (×1.10); p95 time per token 92.8 to 99.7 ms (×1.07); "
+        "these are means over the seeds). Two calibrations of the same GPU differ by that much: "
+        "allow one replica more.")
+    edge = {**edge, "verdict": "clear", "p95_ttft_ms": [1644.2, 1708.4]}
+    assert "p95 TTFT 1,644 to 1,708 ms" in _edge_line(edge)
+
+
+def test_one_replica_fewer_is_not_minus_one_replicas():
+    from kv_routing_sim.report import recommendation_notes
+
+    def report(delta):
+        return {"recommendation": {
+            "recommended": {"policy": "session-sticky", "n_replicas": 4, "meets_slo": True},
+            "baseline": {"policy": "round-robin", "meets_slo": True},
+            "inr_delta_pct_vs_baseline": -20.0, "replica_delta_vs_baseline": delta}}
+
+    assert recommendation_notes(report(-1))[0].text == "vs round-robin: -20.0% cost, -1 replica"
+    assert recommendation_notes(report(-2))[0].text == "vs round-robin: -20.0% cost, -2 replicas"
+    assert recommendation_notes(report(0))[0].text == "vs round-robin: -20.0% cost, +0 replicas"

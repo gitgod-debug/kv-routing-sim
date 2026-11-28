@@ -28,7 +28,7 @@ TIMING_FIELDS = ("prefill_base_s", "prefill_per_token_s", "prefill_attn_s", "dec
 class CostProfile:
     """Engine timing and cache capacity for one combination of GPU, model and engine flags.
 
-    A profile does not transfer to other hardware (ADR-010); `kvsim calibrate` measures a new one.
+    A profile does not transfer to other hardware; `kvsim calibrate` measures a new one.
     The identity fields record the setup it was measured on, and results from a profile that is not
     `calibrated` are not presented as predictions.
     """
@@ -86,7 +86,7 @@ class CostProfile:
 def load_profile(path: str | Path) -> CostProfile:
     """Load a profile from a JSON file such as `configs/profiles/t4-qwen3-4b-vllm0.30.0.json`.
 
-    A missing or unknown field raises (ADR-004), so a mistyped key cannot fall back to a default,
+    A missing or unknown field raises, so a mistyped key cannot fall back to a default,
     and so does a value no engine could have: a block size or batch limit below 1, fewer than two
     KV blocks, or a timing coefficient that is negative or not a finite number. Keys starting with
     `_` are provenance for the reader and are ignored.
@@ -98,7 +98,7 @@ def resolve_profile(spec: str | Path) -> CostProfile:
     """Load a profile from a file, or by the name of one shipped with the package.
 
     An existing file wins; otherwise the name must match a shipped profile, and anything else raises
-    FileNotFoundError listing the shipped names (ADR-004).
+    FileNotFoundError listing the shipped names.
     """
     path = Path(spec)
     if path.is_file():
@@ -159,7 +159,8 @@ def _profile_from_json(text: str, where: str) -> CostProfile:
     known = {f.name for f in fields(CostProfile)}
     unknown = sorted(set(data) - known)
     if unknown:
-        raise ValueError(f"{where}: unknown profile field(s) {unknown}; known: {sorted(known)}")
+        raise ValueError(f"{where}: {unknown[0]!r} is not a field of a timing profile. A profile "
+                         "is a file written by `kvsim calibrate`, or a copy of a shipped one")
     try:
         profile = CostProfile(**data)
     except TypeError as exc:  # a required field is missing

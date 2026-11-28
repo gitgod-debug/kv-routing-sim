@@ -109,3 +109,14 @@ def test_unknown_policy_fails_loudly():
     with pytest.raises(ValueError, match="unknown policies"):
         policies.resolve(["round-robin", "nope"])
     assert policies.resolve("all") == list(policies.ALL)
+
+
+def test_an_option_that_no_policy_takes_is_refused():
+    """A mistyped option was accepted and ignored, and the run used the default in its place."""
+    with pytest.raises(ValueError, match="unknown policy option 'load_penality'. The policies "
+                                         "take: block_size, hit_ratio, index, key_blocks, "
+                                         "load_penalty"):
+        policies.build("radix-affinity-balanced", 4, load_penality=16)
+    # One set of options may go to several policies: each ignores what is another's.
+    assert policies.build("session-sticky", 4, load_penalty=16).n_replicas == 4
+    assert policies.build("radix-affinity-balanced", 4, load_penalty=16).load_penalty == 16

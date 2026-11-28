@@ -91,7 +91,7 @@ def test_a_profile_with_an_unknown_field_is_refused(tmp_path):
     bad.write_text(json.dumps(raw))
     trace = tmp_path / "t.jsonl"
     main(["generate", "--out", str(trace), "--sessions", "5"])
-    with pytest.raises(SystemExit, match="unknown profile field"):
+    with pytest.raises(SystemExit, match="'decode_per_sequence_s' is not a field of a timing"):
         main(["replay", str(trace), "--profile", str(bad)])
 
 
@@ -165,8 +165,8 @@ def test_crossover_sweep_reports_the_measured_axis_not_the_knob():
 def test_replay_sizes_on_both_halves_of_the_slo_by_default_and_says_so(tmp_path, capsys):
     """The report always shows p95 time per output token, and says what "meets the SLO" was decided
     on. By default that is both halves: the cost model's first-token limit and this command's
-    per-token limit. `--tpot-slo-ms 0` sizes on the first token alone, and a cost model that sets
-    its own per-token limit keeps it whatever the option says."""
+    per-token limit. `--tpot-slo-ms 0` sizes on the first token alone. A cost model that sets its
+    own per-token limit keeps it when the option is not given."""
     trace = tmp_path / "t.jsonl"
     main(["generate", "--out", str(trace), "--sessions", "30", "--turns", "3", "--rate", "3"])
     capsys.readouterr()
@@ -197,8 +197,7 @@ def test_replay_sizes_on_both_halves_of_the_slo_by_default_and_says_so(tmp_path,
     both.write_text(pathlib.Path("configs/cost_model.yaml").read_text().replace(
         "  ttft_p95_ms: 2000\n", "  ttft_p95_ms: 2000\n  tpot_p95_ms: 100\n"))
     out = tmp_path / "r.json"
-    assert main([*args, "--cost-model", str(both), "--tpot-slo-ms", "0",
-                 "--format", "json", "--out", str(out)]) == 0
+    assert main([*args, "--cost-model", str(both), "--format", "json", "--out", str(out)]) == 0
     payload = json.loads(out.read_text())
     assert "and p95 time per output token ≤ 100 ms" in payload["slo"]
     assert "this command's" not in payload["slo"]  # the limit is the cost model's own
@@ -479,3 +478,79 @@ def test_crossover_refuses_a_fleet_that_would_not_fit_in_memory(monkeypatch):
     with pytest.raises(SystemExit, match="a fleet of 300,000 replicas was asked for"):
         main(["crossover", "--replicas", "300000"])
 
+
+
+# A third review, after release 0.2.0, from the installed package.
+
+
+def test_the_command_says_which_version_it_is(capsys):
+    """Releases 0.1.2 and 0.2.0 give different answers, and the tool could not say which it was."""
+    import kv_routing_sim
+
+    with pytest.raises(SystemExit) as stop:
+        main(["--version"])
+    assert stop.value.code == 0
+    assert capsys.readouterr().out.strip() == f"kvsim {kv_routing_sim.__version__}"
+
+
+def test_the_json_report_carries_the_notes_and_the_version(tmp_path, capsys):
+    """A log with no session ids and half its records unusable: the Markdown report warns twice
+    next to its answer, and the JSON said nothing."""
+    import kv_routing_sim
+
+    rows = [{"request_id": f"r{i}", "timestamp": float(i), "prompt_token_ids": list(range(200)),
+             "num_generated_tokens": 8} for i in range(10)]
+    rows += [{"request_id": f"x{i}", "timestamp": float(i)} for i in range(10)]
+    log = tmp_path / "log.jsonl"
+    log.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    args = ["replay", str(log), "--policies", "least-loaded", "--replicas", "1", "--seeds", "1",
+            "--profile", CTX_PROFILE, "--cost-model", "default", "--no-edge-check"]
+    assert main([*args, "--format", "json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["version"] == kv_routing_sim.__version__
+    warnings = [n["text"] for n in payload["notes"] if n["warning"]]
+    assert any(text.startswith("Sessions: no request in this log has a session id")
+               for text in warnings)
+    assert any(text.startswith("Skipped records: 10 of the log's records were not used")
+               for text in warnings)
+    assert main(args) == 0
+    markdown = capsys.readouterr().out
+    for note in payload["notes"]:
+        assert note["text"] in markdown
+
+
+def test_a_measured_profile_that_failed_its_check_has_its_own_banner(tmp_path, capsys):
+    raw = json.loads(pathlib.Path(CTX_PROFILE).read_text())
+    failed = tmp_path / "failed.json"
+    failed.write_text(json.dumps({**raw, "calibrated": False}))
+    trace = tmp_path / "t.jsonl"
+    main(["generate", "--out", str(trace), "--sessions", "5", "--turns", "2"])
+    capsys.readouterr()
+    args = ["replay", str(trace), "--policies", "round-robin", "--replicas", "1", "--seeds", "1"]
+    assert main([*args, "--profile", str(failed)]) == 0
+    err = capsys.readouterr().err
+    assert "this profile is not calibrated. Its timings were measured on a live engine" in err
+    assert "no live engine has been measured" not in err
+    assert main(args) == 0  # no profile at all: the built-in guess
+    assert "no live engine has been measured" in capsys.readouterr().err
+
+
+def test_generate_refuses_a_rate_whose_times_replay_would_refuse(tmp_path):
+    """`kvsim generate --rate 1e-9` wrote a trace that `kvsim replay` then read as milliseconds."""
+    out = tmp_path / "t.jsonl"
+    with pytest.raises(SystemExit, match="error: at this arrival rate the trace spans"):
+        main(["generate", "--out", str(out), "--rate", "1e-9"])
+    assert not out.exists()
+
+
+def test_the_help_explains_seeds_and_the_exit_codes(capsys):
+    with pytest.raises(SystemExit):
+        main(["replay", "--help"])
+    text = " ".join(capsys.readouterr().out.split())
+    assert "how many times each policy and replica count is run" in text
+    assert "replaces the cost model's `tpot_p95_ms`" in text
+    with pytest.raises(SystemExit):
+        main(["--help"])
+    text = " ".join(capsys.readouterr().out.split())
+    assert "`kvsim calibrate` exits with 3 when it wrote a profile that is not calibrated" in text
+    assert "ADR" not in text

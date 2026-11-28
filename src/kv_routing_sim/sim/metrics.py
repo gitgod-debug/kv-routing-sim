@@ -34,7 +34,7 @@ class RunResult:
 
     cache_model: str = "vllm"
 
-    # Cache counters, in tokens as vLLM counts them (ADR-008). `cache_queries` and `cache_hits`
+    # Cache counters, in tokens as vLLM counts them. `cache_queries` and `cache_hits`
     # exclude lookups by preempted requests, as vllm:prefix_cache_* do.
     cache_queries: int = 0
     cache_hits: int = 0
@@ -75,7 +75,7 @@ class RunResult:
 
     @property
     def hit_rate(self) -> float:
-        """Cached tokens over queried tokens, derived from the two counters (ADR-008)."""
+        """Cached tokens over queried tokens, derived from the two counters."""
         return self.cache_hits / self.cache_queries if self.cache_queries else 0.0
 
     @property

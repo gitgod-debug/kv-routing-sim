@@ -2,8 +2,9 @@
 
 vLLM has no single log format, so each field is read from the first of several names seen in
 practice (the alias tuples below). A log with `prompt_token_ids` is preferred, and a `prompt` that
-is a list of integers is read as token ids too. With text alone, `hashing.approx_token_ids` stands
-in, and its block boundaries will not match the engine's.
+is a list is read as token ids too: vLLM takes a prompt as text or as a list of ids, and a list is
+never text. With text alone, `hashing.approx_token_ids` stands in, and its block boundaries will
+not match the engine's.
 """
 
 from __future__ import annotations
@@ -33,25 +34,20 @@ def _first(obj: dict[str, Any], keys: tuple[str, ...]) -> Any:
     return None
 
 
-def _is_token_ids(value: Any) -> bool:
-    """True for a list of integers, which vLLM accepts as a prompt of token ids."""
-    return isinstance(value, list) and all(
-        isinstance(t, int) and not isinstance(t, bool) for t in value
-    )
-
-
 def _map(obj: dict[str, Any], index: int) -> dict[str, Any]:
     ts = _first(obj, _TS)
     if ts is None:
         raise KeyError("no timestamp field")
-    ids = _first(obj, _IDS)
-    if ids is None and _is_token_ids(obj.get("prompt")):
-        ids = obj["prompt"]
+    ids, text = _first(obj, _IDS), _first(obj, _TEXT)
+    if ids is None and isinstance(text, list):
+        # The shared reader checks every entry, so 12.0 is read as 12 and a list of strings (a
+        # batch of prompts) skips the record.
+        ids, text = text, None
     return {
         "arrival_ts": ts,
         "token_ids": ids,
-        "prompt_text": _first(obj, _TEXT),
-        "request_id": _first(obj, _RID) or f"r{index}",
+        "prompt_text": text,
+        "request_id": _first(obj, _RID),
         "session_id": _first(obj, _SID),
         "prompt_tokens": _first(obj, _PTOK),
         "output_tokens": _first(obj, _OTOK),

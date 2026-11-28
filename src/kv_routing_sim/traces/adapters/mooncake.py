@@ -36,7 +36,7 @@ def _sub_hash(trace_id: int, j: int) -> int:
 
 
 def _rows(path: str | Path, stats: TraceStats | None) -> Iterator[tuple[int, dict]]:
-    """Yield valid rows; malformed ones are counted by reason (ADR-004) and skipped."""
+    """Yield valid rows; malformed ones are counted by reason and skipped."""
 
     def skip(reason: str) -> None:
         if stats is not None:

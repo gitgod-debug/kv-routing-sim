@@ -1,4 +1,4 @@
-"""Trace ingestion: adapters read each input format into one versioned record type (ADR-004).
+"""Trace ingestion: adapters read each input format into one versioned record type.
 
 `schema` defines `NormalizedRequest`, `adapters` holds one reader per format, `generator` makes
 synthetic agentic traffic and `hashing` turns prompts into chained block hashes. Prompts are hashed

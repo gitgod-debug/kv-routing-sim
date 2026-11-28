@@ -131,9 +131,11 @@ class SMetricLocal(LMetric):
             self._queued_cost[entry[0]] -= entry[1]
 
     def stats(self) -> dict[str, object]:
-        """Return how many follow-ups stayed, how many moved, and how many requests were balanced.
+        """Return how many follow-ups stayed, how many left the rule, and how many were balanced.
 
-        A follow-up moves when its replica would have missed the deadline; balanced requests are
-        first turns and follow-ups whose history is cached nowhere.
+        `migrated` counts the follow-ups whose replica would have missed the deadline. Each is then
+        placed by the balance score, which can pick the same replica again, so the number is an
+        upper bound on the sessions that moved. Balanced requests are first turns and follow-ups
+        whose history is cached nowhere.
         """
         return {"stuck": self.stuck, "migrated": self.migrated, "balanced": self.balanced}

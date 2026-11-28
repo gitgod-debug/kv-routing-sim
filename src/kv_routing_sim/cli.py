@@ -6,7 +6,11 @@
     kvsim crossover --sharing 0.1,0.3,0.5,0.7,0.9 --rates 4,8,16 --profile <profile.json>
     kvsim calibrate --engine http://localhost:8000 --out configs/profiles/mine.json
 
-Invalid options fail at startup, before any simulation runs (ADR-004).
+Invalid options fail at startup, before any simulation runs.
+
+Exit codes: 0 for an answer, 1 for an option or an input file that cannot be used, 2 for a command
+line that cannot be parsed and for an engine that could not be measured. `kvsim calibrate` exits
+with 3 when it wrote a profile that is not calibrated.
 """
 
 from __future__ import annotations
@@ -20,10 +24,12 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
+from . import __version__
 from .eval.sweep import crossover_sweep
-from .report import render_markdown, to_json
+from .report import json_report, render_markdown, to_json
 from .service import (
     DEFAULT_TPOT_SLO_MS,
+    MAX_SEEDS,
     ConfigError,
     ReplayOptions,
     check_fleet,
@@ -33,6 +39,9 @@ from .service import (
 )
 from .traces import adapters
 from .traces.generator import AgenticWorkload
+
+EXIT_NOT_CALIBRATED = 3
+"""`kvsim calibrate` wrote a profile, and its cache check did not pass."""
 
 PROFILE_HELP = (
     "a profile .json, or a shipped profile's name: t4-qwen3-4b-vllm0.30.0-ctx (checked against "
@@ -45,6 +54,15 @@ Warning: uncalibrated cost profile; no live engine has been measured.
   Not usable: the millisecond and rupee figures, which are shapes, not predictions; nor the
               policy ranking and the replica count as they stand: both change with the hardware.
   Fix:        kvsim calibrate --engine <your vLLM URL> --out mine.json, then --profile mine.json
+"""
+
+NOT_CALIBRATED_BANNER = """
+Warning: this profile is not calibrated. Its timings were measured on a live engine, but its cache
+check did not pass, so the cache model does not predict that engine.
+  Usable:     the latencies, as a rough guide.
+  Not usable: the hit rates, and the replica counts and rupee figures that depend on them.
+  Fix:        read _source.check in the profile. Check --block-size and the engine version, and
+              run kvsim calibrate again.
 """
 
 
@@ -67,10 +85,10 @@ def cmd_replay(args: argparse.Namespace) -> int:
     )
     report = replay(args.trace, options)
     if not report.calibrated:
-        print(UNCALIBRATED_BANNER, file=sys.stderr)
+        measured = any(report.profile.get(k) for k in ("engine_version", "gpu", "model"))
+        print(NOT_CALIBRATED_BANNER if measured else UNCALIBRATED_BANNER, file=sys.stderr)
     payload = report.as_dict()
-    _emit(to_json(payload, indent=2) if args.format == "json" else render_markdown(payload),
-          args.out)
+    _emit(json_report(payload) if args.format == "json" else render_markdown(payload), args.out)
     return 0
 
 
@@ -131,7 +149,7 @@ def cmd_crossover(args: argparse.Namespace) -> int:
 
 def cmd_calibrate(args: argparse.Namespace) -> int:
     """Fit a profile to a running vLLM, check the cache model against it, and write the profile."""
-    from .calib.calibrate import CalibrationError, Engine, calibrate
+    from .calib.calibrate import MIN_DECODE_TOKENS, CalibrationError, Engine, calibrate
 
     _check_engine(args.engine)
     # Checked now: the measurements take minutes, and a profile that cannot be written loses them.
@@ -139,21 +157,24 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
     lo_hi = _ints(args.token_range, "--token-range")
     if len(lo_hi) != 2 or not 0 <= lo_hi[0] < lo_hi[1]:
         raise ConfigError("--token-range must be two integers LO,HI with LO < HI")
-    if args.decode_tokens < 2:
-        raise ConfigError("--decode-tokens must be at least 2 (it measures between tokens)")
+    if args.decode_tokens < MIN_DECODE_TOKENS:
+        raise ConfigError(f"--decode-tokens must be at least {MIN_DECODE_TOKENS}: the first tokens "
+                          "are left out of the timing, and it measures between tokens")
     # The same for every other option: a bad value must not surface minutes into the run.
     lists = {flag: _ints(getattr(args, flag.lstrip("-").replace("-", "_")), flag)
              for flag in ("--prefill-lengths", "--prefill-cached", "--prefill-new",
                           "--decode-batches", "--decode-contexts")}
     for flag, values in lists.items():
-        if any(v < 1 for v in values):
-            raise ConfigError(f"{flag} must be whole numbers of at least 1")
+        least = 0 if flag == "--prefill-cached" else 1  # 0: no prompt is timed after a prefix
+        if any(v < least for v in values):
+            raise ConfigError(f"{flag} must be whole numbers of at least {least}")
     for flag, value, least in (("--reps", args.reps, 1),
                                ("--check-sessions", args.check_sessions, 1),
                                ("--check-turns", args.check_turns, 1),
                                ("--kv-blocks", args.kv_blocks, 2),
                                ("--block-size", args.block_size, 1),
-                               ("--max-num-seqs", args.max_num_seqs, 1)):
+                               ("--max-num-seqs", args.max_num_seqs, 1),
+                               ("--seed", args.seed, 0)):
         if value is not None and value < least:
             raise ConfigError(f"{flag} must be at least {least}")
     if not (math.isfinite(args.timeout) and args.timeout > 0):
@@ -178,25 +199,32 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     text = json.dumps(profile, indent=1) + "\n"
+    out, kept = Path(args.out), None
+    if not ok and _holds_calibrated_profile(out):
+        # A run that failed its check must not replace a profile that passed it.
+        kept, out = out, out.with_name(f"{out.stem}.not-calibrated{out.suffix}")
     try:
-        Path(args.out).write_text(text, encoding="utf-8")
+        out.write_text(text, encoding="utf-8")
     except OSError as exc:
         # The measurements took minutes. Print the profile so that they are not lost.
         print(text)
-        print(f"error: could not write {args.out!r}: {exc}. The profile is printed above: save "
+        print(f"error: could not write {str(out)!r}: {exc}. The profile is printed above: save "
               "it to a file.", file=sys.stderr)
         return 2
     if ok:
-        print(f"wrote {args.out} — calibrated. Use it: kvsim replay <trace> --profile {args.out}")
+        print(f"wrote {out} — calibrated. Use it: kvsim replay <trace> --profile {out}")
         return 0
+    if kept is not None:
+        print(f"{kept} holds a calibrated profile and was left as it is. This run's profile is "
+              f"in {out}.", file=sys.stderr)
     check = profile["_source"]["check"]
     if profile["calibration_error"] is None:
-        print(f"wrote {args.out}, not calibrated: the engine reported no prefix-cache hit during "
+        print(f"wrote {out}, not calibrated: the engine reported no prefix-cache hit during "
               "the check, so the cache model could not be compared with it. Its timings are "
               "measured, but its hit rates would not be. Check that prefix caching is on, and use "
               "more --check-sessions or --check-turns. Details are in _source.check.",
               file=sys.stderr)
-        return 1
+        return EXIT_NOT_CALIBRATED
     if profile["calibration_error"] > args.max_error:
         why = (f"it missed this engine's hit rate by {profile['calibration_error']:.2%} (limit "
                f"{args.max_error:.0%})")
@@ -205,12 +233,20 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
         why = (f"{differing} of {check['cached_tokens_compared']} requests' cached-token counts "
                "differ")
     print(
-        f"wrote {args.out} — not calibrated: the cache model does not predict this engine; {why}. "
+        f"wrote {out} — not calibrated: the cache model does not predict this engine; {why}. "
         "Its timings are measured, but its hit rates would not be. Check --block-size and the "
         "engine version; details in _source.check.",
         file=sys.stderr,
     )
-    return 1
+    return EXIT_NOT_CALIBRATED
+
+
+def _holds_calibrated_profile(path: Path) -> bool:
+    """Whether the file is a profile that passed its cache check."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig")).get("calibrated") is True
+    except (OSError, ValueError, AttributeError, RecursionError):
+        return False
 
 
 def cmd_profiles(args: argparse.Namespace) -> int:
@@ -229,9 +265,15 @@ def cmd_profiles(args: argparse.Namespace) -> int:
         except CalibrationError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
+        # A value the engine did not report is unknown, not the default that stood in for it.
         read = {"model": info.model, "engine_version": info.version,
-                "block_size": info.block_size, "max_num_seqs": info.max_num_seqs}
+                "block_size": None if "block_size" in info.assumed else info.block_size,
+                "max_num_seqs": None if "max_num_seqs" in info.assumed else info.max_num_seqs}
         given = {k: v if v is not None else read.get(k) for k, v in given.items()}
+        for name in ("block_size", "max_num_seqs"):
+            if name in info.assumed and given[name] is None:
+                print(f"note: the engine does not report {name}. Give it with "
+                      f"--{name.replace('_', '-')}.", file=sys.stderr)
     if not any(v is not None for v in given.values()):
         print(render_list(measured_profiles()))
         return 0
@@ -309,6 +351,7 @@ def _emit(text: str, out: str | None) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="kvsim", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--version", action="version", version=f"kvsim {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     r = sub.add_parser("replay", help="replay a trace through routing policies")
@@ -316,8 +359,12 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--policies", default="all",
                    help="comma-separated names, or 'all' for the seven standard policies; the two "
                         "ported published ones are asked for by name: lmetric, smetric-local")
-    r.add_argument("--replicas", default="1-8")
-    r.add_argument("--seeds", type=int, default=5)
+    r.add_argument("--replicas", default="1-8",
+                   help="replica counts to try: a range such as 1-8, or a list such as 1,2,4")
+    r.add_argument("--seeds", type=int, default=5,
+                   help="how many times each policy and replica count is run, each with another "
+                        "seed for the policies' random tie-breaks (default: %(default)s, at most "
+                        f"{MAX_SEEDS:,}). A configuration meets the target only if every run does")
     r.add_argument("--block-size", type=int, default=16)
     r.add_argument("--format-in", default="vllm-jsonl", choices=sorted(adapters.REGISTRY))
     r.add_argument("--token-scale", type=float, default=None,
@@ -328,10 +375,11 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--profile", default=None, help=PROFILE_HELP)
     r.add_argument("--ttft-slo-ms", type=float, default=None,
                    help="p95 time to first token allowed, in ms; replaces the cost model's limit")
-    r.add_argument("--tpot-slo-ms", type=float, default=DEFAULT_TPOT_SLO_MS,
-                   help="p95 time per output token allowed, in ms, when the cost model sets no "
-                        "`tpot_p95_ms` itself (default: %(default)g, the limit MLPerf pairs with "
-                        "a 2 s first token). 0 sizes on the first token alone")
+    r.add_argument("--tpot-slo-ms", type=float, default=None,
+                   help="p95 time per output token allowed, in ms; replaces the cost model's "
+                        f"`tpot_p95_ms` (default: the cost model's, or {DEFAULT_TPOT_SLO_MS:g} "
+                        "when it sets none, the limit MLPerf pairs with a 2 s first token). 0 "
+                        "sizes on the first token alone")
     r.add_argument("--gpu-price-usd", type=float, default=None,
                    help="price of one GPU per hour in US dollars; replaces the cost model's")
     r.add_argument("--format", default="md", choices=("md", "json"))
@@ -380,7 +428,8 @@ def build_parser() -> argparse.ArgumentParser:
     cal = sub.add_parser(
         "calibrate", help="fit a timing profile to your running vLLM and check the cache model"
     )
-    cal.add_argument("--engine", default="http://localhost:8000", help="the vLLM server's URL")
+    cal.add_argument("--engine", default="http://localhost:8000",
+                     help="the vLLM server's address, with or without the /v1 of its API")
     cal.add_argument("--out", required=True, help="where to write the profile (.json)")
     cal.add_argument("--model", default=None, help="served model name (default: /v1/models)")
     cal.add_argument("--gpu", default=None, help="GPU name for the profile (default: nvidia-smi "
@@ -400,14 +449,17 @@ def build_parser() -> argparse.ArgumentParser:
     cal.add_argument("--decode-batches", default="1,2,4,8,16")
     cal.add_argument("--decode-contexts", default="32,512,1024",
                      help="prompt lengths for the decode cells: they fit the context term")
-    cal.add_argument("--decode-tokens", type=int, default=64)
+    cal.add_argument("--decode-tokens", type=int, default=64,
+                     help="tokens generated in each decode cell (at least 10)")
     cal.add_argument("--check-sessions", type=int, default=16)
     cal.add_argument("--check-turns", type=int, default=3)
     cal.add_argument("--max-error", type=float, default=0.05,
                      help="largest relative hit-rate error that still counts as calibrated")
     cal.add_argument("--token-range", default="1000,30000",
                      help="token ids for the random prompts, LO,HI (must be valid for the model)")
-    cal.add_argument("--seed", type=int, default=0)
+    cal.add_argument("--seed", type=int, default=None,
+                     help="seed of the random prompts (default: a new one each run, so that the "
+                          "engine's cache cannot hold them from an earlier run)")
     cal.add_argument("--timeout", type=float, default=600.0, help="per-request timeout, seconds")
     cal.set_defaults(func=cmd_calibrate)
     return parser

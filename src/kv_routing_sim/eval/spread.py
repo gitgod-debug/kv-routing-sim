@@ -39,6 +39,7 @@ def replica_spread(
     replicates: Sequence[CostProfile],
     trace_info: dict[str, Any] | None = None,
     on_run: RunCallback | None = None,
+    policy_kwargs: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Size each policy on the pooled fit and on each repeat's fit alone.
 
@@ -51,7 +52,8 @@ def replica_spread(
     per_repeat = []
     for prof in replicates:
         points, _ = sweep(trace, policies=policies, replica_counts=replica_counts, seeds=seeds,
-                          profile=prof, cost=cost, trace_info=trace_info, on_run=on_run)
+                          profile=prof, cost=cost, trace_info=trace_info, on_run=on_run,
+                          policy_kwargs=policy_kwargs)
         per_repeat.append(required_replicas(points))
     not_met = max(replica_counts) + 1
 

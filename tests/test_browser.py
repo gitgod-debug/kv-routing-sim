@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shlex
 
+import kv_routing_sim
 from kv_routing_sim import browser, data
 from kv_routing_sim.cli import main
 
@@ -29,7 +30,11 @@ def test_the_command_the_page_shows_reproduces_its_report(tmp_path, monkeypatch,
     assert main(shlex.split(generate)[1:]) == 0
     assert main([*shlex.split(replay)[1:], "--format", "json", "--out", "cli.json"]) == 0
     capsys.readouterr()
-    assert json.loads((tmp_path / "cli.json").read_text()) == result["report"]
+    written = json.loads((tmp_path / "cli.json").read_text())
+    # The command's JSON is the page's report, with the notes and the version beside it.
+    assert written.pop("notes") == result["notes"]
+    assert written.pop("version") == kv_routing_sim.__version__
+    assert written == result["report"]
 
 
 def test_invalid_settings_come_back_as_an_error_message(tmp_path):
