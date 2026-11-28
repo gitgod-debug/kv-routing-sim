@@ -789,3 +789,54 @@ def test_the_command_refuses_a_plan_with_one_value_before_it_asks_the_engine(tmp
     with pytest.raises(SystemExit, match="--token-range must span at least 1,000 token ids"):
         main(["calibrate", "--engine", "http://127.0.0.1:1", "--out", out,
               "--token-range", "1000,1001"])
+
+
+def test_a_stream_cut_before_its_usage_block_is_named():
+    """An engine that stops in the middle of a stream sends tokens and no usage block. The reason
+    given was "the engine counted None prompt tokens"."""
+    from kv_routing_sim.calib.calibrate import _check
+
+    cut = {"error": None, "t_first": 1.0, "t_last": 2.0, "t_chunks": [1.0, 2.0], "usage": None}
+    assert _check(cut, 64, 8).startswith("the stream ended without its usage block")
+    whole = {**cut, "usage": {"prompt_tokens": 65, "completion_tokens": 8}}
+    assert _check(whole, 64, 8) == "the engine counted 65 prompt tokens, we sent 64"
+    assert _check({**cut, "usage": {"prompt_tokens": 64, "completion_tokens": 8}}, 64, 8) is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the test sends SIGINT to a child process")
+def test_ctrl_c_ends_a_calibration_at_once_while_requests_wait(tmp_path):
+    """The decode stage sends its requests from threads. With an engine that has stopped
+    answering, Ctrl-C held the command until every request timed out."""
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    child = (
+        "import sys, time\n"
+        "from concurrent.futures import ThreadPoolExecutor\n"
+        "import kv_routing_sim.calib.calibrate as c\n"
+        "from kv_routing_sim import cli\n"
+        "def stalled(*args, **kwargs):\n"
+        "    print('ready', flush=True)\n"
+        "    with ThreadPoolExecutor(2) as pool:\n"
+        "        list(pool.map(lambda _: time.sleep(60), range(2)))\n"
+        "c.calibrate = stalled\n"
+        "args = ['calibrate', '--engine', 'http://127.0.0.1:9', '--out', sys.argv[1]]\n"
+        "sys.exit(cli.main(args))\n")
+    out = tmp_path / "p.json"
+    proc = subprocess.Popen([sys.executable, "-c", child, str(out)], stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    try:
+        assert proc.stdout.readline().strip() == "ready"
+        time.sleep(0.5)  # the main thread is now waiting for the two requests
+        sent = time.monotonic()
+        proc.send_signal(signal.SIGINT)
+        _, err = proc.communicate(timeout=20)
+        took = time.monotonic() - sent
+    finally:
+        proc.kill()
+    assert proc.returncode == 130
+    assert took < 10
+    assert err.strip().splitlines()[-1] == "stopped. No profile was written."
+    assert not out.exists()

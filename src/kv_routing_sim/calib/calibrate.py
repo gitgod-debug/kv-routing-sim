@@ -369,6 +369,9 @@ def _check(rec: dict[str, Any], prompt_tokens: int, max_tokens: int) -> str | No
         return rec["error"]
     if rec["t_first"] is None:
         return "no token was streamed"
+    if rec["usage"] is None:
+        return ("the stream ended without its usage block: the engine stopped it early, or "
+                "something between here and the engine removed it")
     if u.get("prompt_tokens") != prompt_tokens:
         return f"the engine counted {u.get('prompt_tokens')} prompt tokens, we sent {prompt_tokens}"
     if u.get("completion_tokens") != max_tokens:

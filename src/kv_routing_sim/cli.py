@@ -19,6 +19,7 @@ import argparse
 import json
 import math
 import os
+import signal
 import sys
 import urllib.parse
 from pathlib import Path
@@ -159,6 +160,32 @@ def cmd_crossover(args: argparse.Namespace) -> int:
     return 0
 
 
+_NOT_SET = object()
+
+
+def _stop_at_once(signum: int, frame: Any) -> None:
+    """Ctrl-C during a calibration: end now, with the shell's code for it.
+
+    The decode stage sends several requests at once, each from a thread of its own. Raising in
+    the main thread would wait for every one of them, and a request to an engine that has stopped
+    answering waits for `--timeout`. Nothing is half-written at this point: the profile is
+    written once, after the last request.
+    """
+    try:
+        sys.stderr.write("stopped. No profile was written.\n")
+        sys.stderr.flush()
+    finally:
+        os._exit(130)
+
+
+def _on_interrupt(handler: Any) -> Any:
+    """Set what Ctrl-C does and return what it did before. Only the main thread may set it."""
+    try:
+        return signal.signal(signal.SIGINT, handler)
+    except ValueError:  # not the main thread: Ctrl-C stays as it was
+        return _NOT_SET
+
+
 def cmd_calibrate(args: argparse.Namespace) -> int:
     """Fit a profile to a running vLLM, check the cache model against it, and write the profile."""
     from .calib.calibrate import (
@@ -206,6 +233,7 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
         if len(set(lists[flag])) < 2:
             raise ConfigError(f"{flag} needs at least two different values: a cost is fitted "
                               "from the difference between them")
+    before = _on_interrupt(_stop_at_once)
     try:
         profile, ok = calibrate(
             Engine(args.engine, timeout_s=args.timeout, api_key=_api_key(args)),
@@ -225,12 +253,16 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
-        # Requests under way would hold the command until each of them times out.
+        # Reached where the handler could not be set. Requests under way would otherwise hold
+        # the command until each of them times out.
         print("stopped. No profile was written.", file=sys.stderr, flush=True)
         os._exit(130)
     except ANSWER_ERRORS as exc:
         print(f"error: {_unknown_answer(exc)}", file=sys.stderr)
         return 2
+    finally:
+        if before is not _NOT_SET:
+            _on_interrupt(before)
     text = json.dumps(profile, indent=1) + "\n"
     out, kept = Path(args.out), None
     if not ok and _holds_calibrated_profile(out):
