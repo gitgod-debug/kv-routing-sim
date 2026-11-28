@@ -48,9 +48,10 @@ STRAY_SHARE = 20
 TEXT_SCALE_TOLERANCE = 0.02
 TEXT_SCALE_RANGE = (1 / 1024, 1024.0)
 # A request's own ratio of count to stand-ins is far from the log's typical one beyond this
-# factor. Its count is then left out of the log's factor: a count that leaves out an image, or
-# one that went wrong, must not move every prompt.
-TEXT_RATIO_FAR = 2.0
+# factor. Its count is then left out of the log's factor: a count that holds an image, or one
+# that went wrong, must not move every prompt. Kinds of text differ by less: ids and code have
+# about twice the tokens of prose for the same characters, Chinese about three times.
+TEXT_RATIO_FAR = 4.0
 # No request has this many tokens. A larger count is 1e308 or a number of thirty digits, which a
 # log holds where a value went wrong, and it would print as hundreds of digits in a message.
 LARGEST_COUNT = 2**40

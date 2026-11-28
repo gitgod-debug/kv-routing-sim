@@ -440,20 +440,20 @@ def _prompt_text_line(text: dict[str, Any], read: int) -> str:
         far = text.get("requests_with_a_count_far_from_it") or 0
         if far:
             line += (f" {_n(far, 'request')} {'has' if far == 1 else 'have'} a count that is "
-                     "more than twice or less than half of what the others give for such a "
-                     "text, and got the length that the text gives.")
+                     "more than four times or less than a quarter of what the others give for "
+                     "such a text. Their counts were not used for the factor.")
         got, said = text.get("prompt_tokens_read"), text.get("log_prompt_tokens")
         if got and said and abs(got - said) > TEXT_TOTAL_OFF * said:
             line += (f" As read, the prompts with a count add up to {got:,} tokens, and the "
                      f"log's counts to {said:,}: the load simulated is "
                      f"{100 * abs(got - said) / said:.0f}% too "
                      f"{'low' if got < said else 'high'}.")
-        if not 0.5 <= typical <= 2:
+        if not 0.4 <= typical <= 2.5:
             line += (" Text in a script without spaces, such as Chinese, has far more tokens "
                      "than one for four characters, which explains a ratio like this."
-                     if other_script and typical > 2 else
-                     " A tokenizer does not explain a difference that large: check that the log "
-                     "holds the whole prompt. Images are in the count and not in the text.")
+                     if other_script and typical > 2.5 else
+                     " A ratio like this is unusual for text: check that the log holds the "
+                     "whole prompt. Images are in the count and not in the text.")
     if other_script and counted < text["requests"]:
         share = 100 * text["characters_outside_ascii"] / characters
         line += (f" {share:.0f}% of the text's characters are outside ASCII. Four characters "

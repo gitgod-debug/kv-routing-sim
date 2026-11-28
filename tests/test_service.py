@@ -488,13 +488,13 @@ def test_text_prompts_and_a_count_beside_token_ids_are_said(tmp_path):
         "counted as 1.79 tokens and the prompt lengths add up to the log's own total." \
         in note.text
     assert note.text.endswith(" With token ids the prompts are read exactly.")
-    assert "A tokenizer does not explain" not in note.text
+    assert "is unusual for text" not in note.text
     assert report.trace["traffic"]["prompt_tokens"] == pytest.approx(9000, abs=6)
     # Every repeat of the prompt is found whole: five of six prompts are hits.
     assert report.points[0]["hit_rate"] == pytest.approx(5 / 6, abs=0.01)
     # Four times the text is more than a tokenizer explains, and the report says to check the log.
     report = replay(chat_log(3400, "far.jsonl"), _options(trace_format="openai-log", **FAST))
-    assert "A tokenizer does not explain a difference that large" in _notes(
+    assert "A ratio like this is unusual for text: check that the log holds the whole" in _notes(
         report, "Prompt text")[0].text
 
     rows = [_row(i, num_prompt_tokens=999) for i in range(6)]
@@ -1011,7 +1011,7 @@ def test_text_in_a_script_without_spaces_is_said(tmp_path):
     report = replay(_log(tmp_path, counted, "zh2.jsonl"),
                     _options(trace_format="openai-log", **FAST))
     note = _notes(report, "Prompt text")[0].text
-    assert "A tokenizer does not explain" not in note
+    assert "is unusual for text" not in note
     assert "Text in a script without spaces, such as Chinese" in note
     assert "are too short here" not in note
 
