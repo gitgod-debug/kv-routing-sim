@@ -71,7 +71,7 @@ def build(name: str, n_replicas: int, **kwargs: object) -> RoutingPolicy:
     try:
         cls = REGISTRY[name]
     except KeyError:
-        raise ValueError(f"unknown policy {name!r}; available: {list(REGISTRY)}") from None
+        raise ValueError(f"unknown policy {name!r}. Available: {', '.join(REGISTRY)}") from None
     unknown = sorted(set(kwargs) - OPTIONS)
     if unknown:
         raise ValueError(f"unknown policy option {unknown[0]!r}. The policies take: "
@@ -80,12 +80,22 @@ def build(name: str, n_replicas: int, **kwargs: object) -> RoutingPolicy:
 
 
 def resolve(names: str | list[str]) -> list[str]:
-    """Turn `all` or a comma-separated list into validated policy names."""
+    """Turn `all` or a comma-separated list into validated policy names.
+
+    `all` stands for the seven standard policies and can be given with others, as in
+    `all,lmetric`. Names are read without regard to case, and a name given twice counts once.
+    """
     if isinstance(names, str):
-        names = [n.strip() for n in names.split(",") if n.strip()]
-    if names == ["all"]:
-        return list(ALL)
-    unknown = [n for n in names if n not in REGISTRY]
-    if unknown:
-        raise ValueError(f"unknown policies {unknown}; available: {list(REGISTRY)}")
-    return names
+        names = names.split(",")
+    out: list[str] = []
+    for given in names:
+        name = given.strip().lower()
+        if not name:
+            continue
+        if name != "all" and name not in REGISTRY:
+            raise ValueError(f"unknown policy {given.strip()!r}. Available: "
+                             f"{', '.join(REGISTRY)}, or all for the first {len(ALL)}")
+        for known in (ALL if name == "all" else (name,)):
+            if known not in out:
+                out.append(known)
+    return out

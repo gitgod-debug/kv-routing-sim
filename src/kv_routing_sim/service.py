@@ -158,15 +158,15 @@ class ReplayReport:
 
 
 def parse_replicas(spec: str) -> list[int]:
-    """Parse "1-8" or "1,2,4,8" into a list of positive replica counts."""
+    """Parse "1-8" or "1,2,4,8" into replica counts, each once and in rising order."""
     spec = spec.strip()
     try:
         if "-" in spec and "," not in spec:
-            lo, hi = (int(x) for x in spec.split("-", 1))
+            lo, hi = (_count(x) for x in spec.split("-", 1))
             counts: range | list[int] = range(lo, hi + 1)
             asked = hi - lo + 1
         else:
-            counts = [int(x) for x in spec.split(",") if x.strip()]
+            counts = [_count(x) for x in spec.split(",") if x.strip()]
             asked = len(counts)
     except ValueError:
         raise ConfigError(f"could not parse replicas {spec!r}; use '1-8' or '1,2,4'") from None
@@ -179,7 +179,16 @@ def parse_replicas(spec: str) -> list[int]:
     if max(counts) > MAX_REPLICAS:
         raise ConfigError(f"replicas {spec!r} asks for a fleet of {max(counts):,}. The largest "
                           f"fleet is {MAX_REPLICAS:,} replicas.")
-    return list(counts)
+    return sorted(set(counts))
+
+
+def _count(text: str) -> int:
+    """A replica count as plain digits. `int()` would also read "1_0" as 10."""
+    text = text.strip()
+    digits = text[1:] if text[:1] in ("+", "-") else text
+    if not (digits.isascii() and digits.isdigit()):
+        raise ValueError(text)
+    return int(text)
 
 
 def resolve_policies(spec: str) -> list[str]:

@@ -61,7 +61,9 @@ def test_progress_is_reported_after_every_run_of_every_stage(trace):
 @pytest.mark.parametrize(("overrides", "message"), [
     ({"replicas": "two"}, "could not parse replicas"),
     ({"replicas": "0-2"}, "positive integers"),
-    ({"policies": "nope"}, "unknown policies"),
+    ({"policies": "nope"}, "unknown policy 'nope'"),
+    ({"replicas": "1_0"}, "could not parse replicas"),
+    ({"replicas": "１-２"}, "could not parse replicas"),
     ({"seeds": 0}, "seeds must be from 1 to 1,000"),
     ({"seeds": 1001}, "seeds must be from 1 to 1,000"),
     ({"block_size": 32}, "does not match the profile"),
@@ -384,6 +386,12 @@ def test_a_log_without_session_ids_says_so_next_to_the_answer(tmp_path):
     for n in (1, 2):
         assert rows[("session-sticky", n)] == rows[("least-loaded", n)]
     assert "30 requests in 30 sessions" in _notes(report, "Traffic read")[0].text
+    # When that policy is the pick, the headline says what it is here.
+    from kv_routing_sim.report import render_markdown
+
+    alone = replay(path, _options(policies="session-sticky", **FAST))
+    assert "**session-sticky (here the same as least-loaded: the log has no session ids) on " \
+        in render_markdown(alone.as_dict())
 
 
 def test_one_session_id_for_every_request_and_ids_on_only_some_are_said(tmp_path):
@@ -578,3 +586,11 @@ def test_a_profile_measured_but_not_calibrated_says_that_and_not_unmeasured(trac
                                                        "were measured on a live engine")
     guess = replay(trace, _options(profile=None, **FAST))
     assert guess.recommendation["WARNING"].startswith("UNCALIBRATED.")
+
+
+def test_replica_counts_are_run_once_each_and_in_rising_order():
+    from kv_routing_sim.service import parse_replicas
+
+    assert parse_replicas("4,2,2,+3") == [2, 3, 4]
+    assert parse_replicas(" 1 - 3 ") == [1, 2, 3]
+    assert parse_replicas("2,") == [2]

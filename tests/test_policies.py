@@ -106,7 +106,7 @@ def test_consistent_hash_sends_identical_prefixes_to_one_replica():
 def test_unknown_policy_fails_loudly():
     with pytest.raises(ValueError, match="unknown policy"):
         policies.build("does-not-exist", 4)
-    with pytest.raises(ValueError, match="unknown policies"):
+    with pytest.raises(ValueError, match="unknown policy 'nope'"):
         policies.resolve(["round-robin", "nope"])
     assert policies.resolve("all") == list(policies.ALL)
 
@@ -120,3 +120,19 @@ def test_an_option_that_no_policy_takes_is_refused():
     # One set of options may go to several policies: each ignores what is another's.
     assert policies.build("session-sticky", 4, load_penalty=16).n_replicas == 4
     assert policies.build("radix-affinity-balanced", 4, load_penalty=16).load_penalty == 16
+
+
+def test_all_can_be_given_with_other_policies_and_names_ignore_case():
+    """`--policies all,lmetric` was refused as an unknown policy called "all"."""
+    assert policies.resolve("all") == list(policies.ALL)
+    assert policies.resolve("all,lmetric") == [*policies.ALL, "lmetric"]
+    assert policies.resolve(" Round-Robin , ALL ") == list(policies.ALL)
+    assert policies.resolve("session-sticky,round-robin,session-sticky") == [
+        "session-sticky", "round-robin"]
+    assert policies.resolve(" , ") == []
+    with pytest.raises(ValueError) as caught:
+        policies.resolve("round_robin")
+    assert str(caught.value) == (
+        "unknown policy 'round_robin'. Available: round-robin, least-loaded, power-of-two, "
+        "consistent-hash-prefix, radix-affinity, radix-affinity-balanced, session-sticky, "
+        "lmetric, smetric-local, or all for the first 7")

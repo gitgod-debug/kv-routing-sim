@@ -138,8 +138,8 @@ def _trace_notes(report: dict[str, Any]) -> list[Note]:
                             in sorted((trace.get("skip_reasons") or {}).items()))
         notes.append(Note(
             f"Skipped records: {skipped:,} of the log's records were not used ({reasons}). "
-            f"This answer is for the {read:,} requests that were read, so the log's real load is "
-            "higher than the load simulated.", warning=True))
+            f"This answer is for the {_n(read, 'request')} that {'was' if read == 1 else 'were'} "
+            "read, so the log's real load is higher than the load simulated.", warning=True))
     assumed = trace.get("assumed") or {}
     limits = assumed.get("max_tokens_as_output_length")
     if limits:
@@ -249,10 +249,15 @@ def _recommendation_section(report: dict[str, Any]) -> list[str]:
     chosen = rec.get("recommended")
     if not chosen:
         return []
+    name = chosen["policy"]
+    traffic = (report.get("trace") or {}).get("traffic") or {}
+    if name == "session-sticky" and traffic and not traffic.get("sessions"):
+        # Without session ids this policy has nothing to keep together.
+        name += " (here the same as least-loaded: the log has no session ids)"
     lines = [
         "## Recommendation",
         "",
-        f"**{chosen['policy']} on {chosen['n_replicas']} replica(s)** — {rec.get('reason', '')}",
+        f"**{name} on {chosen['n_replicas']} replica(s)** — {rec.get('reason', '')}",
         "",
     ]
     for note in recommendation_notes(report):
