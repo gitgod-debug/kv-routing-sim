@@ -2,19 +2,29 @@
 
 **A calibrated instrument, plus a replication.**
 
-kv-routing-sim is a trace-driven simulator for LLM serving on several replicas. It models the
-prefix cache of each replica and the routing of requests between them. The cache model was checked
-against the counters of a live vLLM, and the error is published here. The routing result is not
-new: others published it first, and this project only repeats it. Every test was written down
-before it ran. Where a result was already known when its test was written, this page says so. The
-tests that failed are in the table below, together with the others.
+kv-routing-sim is a trace-driven simulator for LLM serving on several GPUs. It answers one
+question: for this traffic, which routing policy and how many GPUs hold a latency target? It models
+the prefix cache of each replica and the routing of requests between them.
+
+It is an instrument because its error is measured and published. On a trace sent one request at a
+time, its cache model matched a live vLLM to the token, on vLLM 0.30.0 and again on 0.34.0
+(Qwen3-4B on a Tesla T4). On two live replicas its hit rates were within 1.4%. Its timing model
+predicted p95 time to first token within 1.41× on traffic it had never seen, and it fails at the
+knee of a GPU's load curve. Every test was written down before it ran. The tests that failed are
+in the table below, together with the others.
+
+The routing result is not new: others published it first, and this project only repeats it.
+Where a result was already known when its test was written, this page says so.
 
 The simulator has also replayed a public trace of 739 coding-agent sessions end to end, at its
 recorded size (53,967 requests, 7.8 billion prompt tokens). That run covers cache accounting and
 routing only. It has no timing.
 
 [Run it on your traffic](https://gitgod-debug.github.io/kv-routing-sim/run.html) in the browser.
-There is nothing to install, and the log you choose is never uploaded.
+There is nothing to install, and the log you choose is never uploaded. To run it on your machine,
+`pip install kv-routing-sim` and two commands are enough: see [Install](#install).
+
+This page is long, so most sections are folded. A line with a small triangle opens one.
 
 ## What was checked, and how far off it is
 
@@ -61,7 +71,12 @@ would have saved them.
 
 These numbers are simulated, on calibration A of one T4 (vLLM 0.30.0, Qwen3-4B), with generated
 traffic. The intervals are bootstrap intervals over sessions. Rupees are for a T4 at $0.526 an hour
-and ₹95.87 a dollar, both cited and dated in `configs/cost_model.yaml`. The grid ran six policies.
+and ₹95.87 a dollar, both cited and dated in `configs/cost_model.yaml`.
+
+<details>
+<summary><b>How to read this table: the policies with no row, what the 27 tokens are, and what the rupees count</b></summary>
+
+The grid ran six policies.
 A policy with no row did not meet the target at any GPU count of the grid: pure prefix-affinity and
 prefix-affinity with a load weight of 1 under the first-token target, and every form of
 prefix-affinity under both targets. A higher hit rate does not mean fewer GPUs. Prefix-affinity
@@ -74,6 +89,8 @@ Round-robin's 669 is mostly a rate. Rupees are counted over the whole run of a s
 service that ran all day at this rate would pay about a quarter less. This test was registered
 before it ran, as S1: [the report](artifacts/results/session_cost/report.md), made by
 `scripts/session_cost.py`.
+
+</details>
 
 ## Every registered test, and what happened
 
@@ -219,6 +236,9 @@ an addendum (see below). The files of release 0.1.2 that changed are kept, byte 
 code (`engine_version="0.1.2"`). The predictions that were registered before each GPU run were made
 with it, so the tests check them with it.
 
+<details>
+<summary><b>What did not change, what changed, and what the registration missed</b></summary>
+
 **What did not change.** Computed again with the fixed engine, every registered prediction of
 Phase 3 (H3 and H4, and so V1), C1, C2 and C3 is the same, to the token and to the millisecond. So
 the cache model is exact on the same tests as before, on vLLM 0.30.0 and 0.34.0. The timing checks
@@ -321,12 +341,17 @@ this release found more gaps, and 0.2.0 closes them too:
 - The fleet size, the token scale and the arrival rate have limits. An unwritable output path, a
   malformed engine address and a line nested too deep now end in one line, not in a traceback.
 
+</details>
+
 ## What changed in 0.2.1
 
 Release 0.2.1 changes no stored result. The engine, the cache model and every number above are
 those of 0.2.0, and `python scripts/reproduce.py` gives the same files with both. A third review
 (28 November 2026) used only the package from PyPI, as a new user would. It found inputs that gave
 a wrong answer without a warning. 0.2.1 fixes them.
+
+<details>
+<summary><b>What was fixed, and what is known and not changed</b></summary>
 
 **Your own log.**
 - A log with prompt text and the engine's token counts (`--format-in openai-log` with a `usage`
@@ -380,7 +405,14 @@ that derives those results again.
 - `kvsim replay` runs balanced prefix-affinity with a load weight of 1. The registered tests
   chose 16. The command has no option for the weight yet.
 
+</details>
+
 ## Ten questions a skeptic should ask
+
+Each question has its answer with a number, and the place where that answer stops holding.
+
+<details>
+<summary><b>The ten questions</b></summary>
 
 | | Question | Answer, with its number | Where it does not hold |
 |---|---|---|---|
@@ -394,6 +426,8 @@ that derives those results again.
 | 8 | Real traffic? | Three public traces, each test registered before it ran. One of them (AgentX, 739 coding-agent sessions) was also replayed whole, at its recorded size. The cache model served exactly what the raw file allows. With 1 Mi tokens of cache per replica, round-robin computed 46.64% of the prompt tokens again, and session-sticky 1.32% (L1) | The time-based tests ran on traces scaled down 16 to 64 times. R1 failed twice, R2 could not be tested on the checked timing model, and R3 held in 2 of 4 rules. The full-size replay has no timing, because no GPU here was timed on prompts that long |
 | 9 | What breaks first at 100×? | Memory for block hashes: 537 MiB for 80,000 requests, before the simulation starts | Whether many real replicas stay matched cannot be answered on a CPU. Two live replicas are the most that was measured |
 | 10 | Can I rebuild your tables myself? | `python scripts/reproduce.py`: twenty-one steps, about 13 minutes on a laptop. Every file a step writes is compared with the committed one | It runs the analysis of each GPU run again, on the raw files stored here. It cannot repeat a GPU measurement. Not covered yet: the first two sweeps, H6, the scale test, the real-trace runs, and the stored grids that some analyses start from |
+
+</details>
 
 ---
 
@@ -414,27 +448,6 @@ GPUs: send the follow-up requests of a session to the instance that served it. L
 al., OSDI '26) had shown before that a hand-weighted mix of a cache score and a load score has no
 right weight. What this repository adds is an independent agreement on a small calibrated model,
 from tests registered before they ran.
-
-Both published policies have since been run here, as ports, on a public production trace (R3,
-registered first). Two of its four rules held, and two of my predictions failed. Under the
-first-token target, neither policy needs more GPUs than session-sticky at any load. R3 runs on
-four calibrations: the shipped one and the three fits of C4. LMetric ties session-sticky
-on three calibrations of four, and needs one fewer on the fourth. SMetric's rule needs one fewer at
-the highest load on three calibrations of four (6 against 7), and ties on the fourth. With a limit
-on token speed as well, LMetric needs one or two GPUs fewer at the highest load, and SMetric's rule
-two or three. That is a reported number, not a tested rule. The ports were written for this
-repository, so none of this is a result about the two systems themselves.
-
-SMetric also names a weakness of session-sticky routing. Real sessions differ a lot in size, and
-then the load goes out of balance: 2.17× on its testbed. This did not show on that trace (1.14× at
-most, because its sessions are short), and every generated session here has the same number of
-turns. So this weakness is still not tested in this repository.
-
-Since then, others have measured both sides (found by the check of 2026-11-25). On SGLang, session
-affinity cut the uncached input by 48.2% and 46.1% compared with round-robin (arXiv 2610.15366).
-Vesta (arXiv 2610.14686) measured the cost of the pure form. Sending every turn to the instance
-that holds its cache gave a mean time to first token of 2,819 ms, where SMetric gave 2,060 ms. At
-higher load it was 5,457 ms against 3,329 ms.
 
 How it was measured: simulated agent traffic, the cache model calibrated against a live vLLM (see
 the calibration report below), a context-aware T4 timing model, and a 2-second p95 TTFT target. The
@@ -460,6 +473,30 @@ registered re-test exactly. There is one generated trace per point and three see
 and a point counts only if every seed holds the target. T4 figures, on calibration A only. On B
 and C the 64-prompt points move by up to two replicas, as the table above shows.*
 
+<details>
+<summary><b>The two published policies run here, a weakness of session-sticky routing that is not tested, what others measured since, the scope, and the demo page</b></summary>
+
+Both published policies have since been run here, as ports, on a public production trace (R3,
+registered first). Two of its four rules held, and two of my predictions failed. Under the
+first-token target, neither policy needs more GPUs than session-sticky at any load. R3 runs on
+four calibrations: the shipped one and the three fits of C4. LMetric ties session-sticky
+on three calibrations of four, and needs one fewer on the fourth. SMetric's rule needs one fewer at
+the highest load on three calibrations of four (6 against 7), and ties on the fourth. With a limit
+on token speed as well, LMetric needs one or two GPUs fewer at the highest load, and SMetric's rule
+two or three. That is a reported number, not a tested rule. The ports were written for this
+repository, so none of this is a result about the two systems themselves.
+
+SMetric also names a weakness of session-sticky routing. Real sessions differ a lot in size, and
+then the load goes out of balance: 2.17× on its testbed. This did not show on that trace (1.14× at
+most, because its sessions are short), and every generated session here has the same number of
+turns. So this weakness is still not tested in this repository.
+
+Since then, others have measured both sides (found by the check of 2026-11-25). On SGLang, session
+affinity cut the uncached input by 48.2% and 46.1% compared with round-robin (arXiv 2610.15366).
+Vesta (arXiv 2610.14686) measured the cost of the pure form. Sending every turn to the instance
+that holds its cache gave a mean time to first token of 2,819 ms, where SMetric gave 2,060 ms. At
+higher load it was 5,457 ms against 3,329 ms.
+
 **Scope:** generated traffic, one GPU type (T4), one model (Qwen3-4B). The replica counts are T4
 figures on the context-aware model, and another calibration usually gives a count within one
 replica of them. They are first-token counts. With a limit on the time per output token as well,
@@ -471,11 +508,35 @@ six policies, 6,912 simulator runs. [`scripts/build_grid.py`](scripts/build_grid
 grid, and accepts it only if it reproduces the registered table exactly. To open the page from a
 clone, run `python -m http.server` in the repository root, then open `http://localhost:8000/site/`.
 
+</details>
+
 ## Calibration report: the simulator against a live vLLM
 
 This is a separate kind of claim, so it has its own section. *"The simulator matches the live
 engine within X%"* shows that the method is careful. It says nothing about the world. The finding
 above says something about the world. The two are kept apart here.
+
+### What was predicted, and what the engine did
+
+The predictions were committed before the run
+([`predictions.json`](artifacts/results/phase3_prereg/predictions.json)) and measured on the engine
+above ([`calibration_report.md`](artifacts/results/phase3_kaggle_t4/calibration_report.md)). The
+trace has 120 agent requests (40 sessions × 3 turns, one shared system prefix), and each workload
+ran three times.
+
+| Workload | Engine (all 3 runs) | Block-pool model (default) | Plain-LRU model (ablation) |
+|---|---|---|---|
+| **W2** one at a time, 1-token outputs | hit rate **0.6090** · 22,664 computed | **0.6090** · 22,664, exact | 0.6073 · 22,760 |
+| **W1** one at a time, 64-token outputs | hit rate **0.4883** · 29,656 computed | **0.4883** · 29,656, exact | 0.6073 · 22,760 |
+| **W3** the same trace, concurrent | hit **0.5076** · **27** preemptions · p95 TTFT **41.0 s** | 0.509 (+0.3%) · 24 · 38.3 s (−6.7%) | 0.6073 (+19.7%) · 0 · 11.2 s (−73%) |
+
+W1 is the important case. The two models agree when requests hold no decode blocks (W2). They
+differ by 11.9 points when requests do hold them. vLLM caches full decode blocks, these blocks take
+space in the same small cache, and they evict useful prefixes. The block-pool model includes this,
+and LRU cannot see it. On a real engine, the block-pool model was right to the token.
+
+<details>
+<summary><b>The engine, the exact command, the hardware, every residual, the fields read from /metrics, and the fitted timing</b></summary>
 
 | | |
 |---|---|
@@ -497,25 +558,6 @@ above says something about the world. The two are kept apart here.
 `vllm:num_requests_running` · `vllm:num_requests_waiting`. Also, for each request, the response's
 `usage.prompt_tokens_details.cached_tokens`. TTFT is measured at the client, over streamed responses.
 
-### What was predicted, and what the engine did
-
-The predictions were committed before the run
-([`predictions.json`](artifacts/results/phase3_prereg/predictions.json)) and measured on the engine
-above ([`calibration_report.md`](artifacts/results/phase3_kaggle_t4/calibration_report.md)). The
-trace has 120 agent requests (40 sessions × 3 turns, one shared system prefix), and each workload
-ran three times.
-
-| Workload | Engine (all 3 runs) | Block-pool model (default) | Plain-LRU model (ablation) |
-|---|---|---|---|
-| **W2** one at a time, 1-token outputs | hit rate **0.6090** · 22,664 computed | **0.6090** · 22,664, exact | 0.6073 · 22,760 |
-| **W1** one at a time, 64-token outputs | hit rate **0.4883** · 29,656 computed | **0.4883** · 29,656, exact | 0.6073 · 22,760 |
-| **W3** the same trace, concurrent | hit **0.5076** · **27** preemptions · p95 TTFT **41.0 s** | 0.509 (+0.3%) · 24 · 38.3 s (−6.7%) | 0.6073 (+19.7%) · 0 · 11.2 s (−73%) |
-
-W1 is the important case. The two models agree when requests hold no decode blocks (W2). They
-differ by 11.9 points when requests do hold them. vLLM caches full decode blocks, these blocks take
-space in the same small cache, and they evict useful prefixes. The block-pool model includes this,
-and LRU cannot see it. On a real engine, the block-pool model was right to the token.
-
 **The fitted T4 timing** (all of it a T4 figure): prefill 0.70 ms per uncached token, and decode
 52.9 ms + 1.23 ms × batch (R² 0.58). It has two limits. They were measured and recorded, not tuned
 away ([`posthoc.md`](artifacts/results/phase3_kaggle_t4/posthoc.md)). First, one sequence decodes
@@ -527,9 +569,17 @@ over-estimates the TTFT of an idle replica by ~20 ms.
 > `vllm:prefix_cache_queries`. There is no `vllm:prefix_cache_hit_rate` metric (checked against
 > `v1/metrics/loggers.py` at v0.29.0). The old V0 gauge was removed together with V0.
 
+</details>
+
 ---
 
 ## What it does
+
+It reads a serving log, models the prefix cache of each replica, routes every request by one of nine
+policies, and recommends a policy and a replica count, with a cost.
+
+<details>
+<summary><b>The five parts, the nine policies by name, and the generator for agent traffic</b></summary>
 
 1. **Trace input.** It reads serving logs (vLLM-style JSONL, OpenAI-style request logs) and three
    public trace formats (Mooncake, AgentX, Qwen-Bailian) into one normalized, versioned request
@@ -562,6 +612,8 @@ An agent sends the system prompt, the tool definitions and the whole conversatio
 turn. So in agent traffic, most of each prompt is shared text. The generator makes traffic of this
 shape, and the prefix-sharing ratio is one of its parameters.
 
+</details>
+
 ---
 
 ## Install
@@ -585,6 +637,9 @@ For the newest code on GitHub instead of the last release, install with
 `pip install git+https://github.com/gitgod-debug/kv-routing-sim`.
 
 Set your own target and GPU price with `--ttft-slo-ms`, `--tpot-slo-ms` and `--gpu-price-usd`.
+
+<details>
+<summary><b>What your own log needs, your own cost model, the two-part target, calibration on your GPU, and how firm an answer is</b></summary>
 
 It runs on your laptop, and your trace never leaves your machine. Prompts are hashed at the adapter
 boundary, so prompt text never enters the simulator. `kvsim --version` says which release you run.
@@ -721,10 +776,19 @@ wrong, and by 1.13–1.14 on the three it got right. Nothing else moves by more 
 ([table](artifacts/results/t1_itl/posthoc_edge.md)). This is five runs of three workloads on one
 GPU. It suggests that the check can see the knee, but it is not a validated threshold.
 
+</details>
+
 ## What carries over to your own fleet
 
 Read this before you trust a number. A calibration is fitted to one GPU, one model and one block
 size. So the answer comes in three levels, and they must not be mixed:
+
+> **These numbers are not for your hardware.** Run `kvsim calibrate` and use your own numbers. The
+> cost model works the same way: every constant is in a config file with a source and a date, so
+> you can disagree with it and run again.
+
+<details>
+<summary><b>The three levels: policy ranking, whether prefix routing pays, absolute ms and ₹</b></summary>
 
 | | What you get | What it costs you |
 |---|---|---|
@@ -732,14 +796,15 @@ size. So the answer comes in three levels, and they must not be mixed:
 | **Whether prefix routing pays** | Whether prefix-affinity is worth building for your prompts and load | Not settled, even on the T4 used here. With one shared prompt or a few: no. Session-sticky needs the fewest replicas, or ties, on all three calibrations. With 64 prompts, the registered test said no on calibration A (2026-09-30). On the two calibrations added later (2026-10-05), it says yes on one and no on the other. The two policies are up to two replicas apart, and calibrations of the same GPU disagree by that much. On the first timing model (no context term), prefix routing paid once prompts outgrew one GPU's cache, and that flip survived four hardware rescalings (H6's crossover half). But that model was wrong about the engine. So the answer depends on the timing model and on its error bar. Measure yours, more than once |
 | **Absolute ms and ₹** | p95 TTFT and ₹/1k requests for your fleet | Run `kvsim calibrate` on your own hardware. It takes a few minutes. The error bar here was measured on one GPU and one model. It does not transfer, and this README will never suggest that it does. On the T4 used here, the first timing model (no context term) was 5–222× optimistic under load. The context-aware model predicts held-out traffic within 1.41× (C2), and so does a profile that `kvsim calibrate` wrote itself (C3). The exception is the knee of the load curve, where a second run of the command was 4.2× off on one p95. All of that is first-token latency. Time per token is now measured too: there the model is within 7% away from the knee, and 1.5–1.7× too slow at it (T1) |
 
-> **These numbers are not for your hardware.** Run `kvsim calibrate` and use your own numbers. The
-> cost model works the same way: every constant is in a config file with a source and a date, so
-> you can disagree with it and run again.
+</details>
 
 ## Where it runs
 
 A GPU is needed only for calibration, which is done offline. Everything that
 is deployed is plain CPU Python:
+
+<details>
+<summary><b>The package, the demo page and the in-browser runner</b></summary>
 
 - **The package**, on your machine, from PyPI (`pip install kv-routing-sim`). This is the main way
   to use it.
@@ -756,6 +821,8 @@ Replaying 80,000 requests through a dict-based trie took 13.5 to 21 seconds on o
 a simulator is useful: you pay for the GPU once, for calibration, and then you can ask "what if"
 thousands of times on a CPU.
 
+</details>
+
 ---
 
 ## Related work, and what is claimed
@@ -763,6 +830,9 @@ thousands of times on a CPU.
 Other people work on the same problem, and more of them than this README said before 2026-10-05.
 Three checks of prior work missed NVIDIA's simulator and the two papers below. The fourth check
 found them.
+
+<details>
+<summary><b>The other simulators and papers, and what this project claims next to them</b></summary>
 
 | Project | What it is, and how this differs |
 |---|---|
@@ -798,6 +868,8 @@ error and the error bars. This section said the same before the check. `Mike-Ew/
 specified the same six policies and the same 2-replica validation in April 2026, and never built
 it. NVIDIA built a larger one.
 
+</details>
+
 ---
 
 ## What breaks at 10× and 100×
@@ -808,6 +880,9 @@ process per case and one CPU core each. The results are in
 sessions × 4 turns = 800 requests) on 8 replicas, with the calibrated T4 profile. Each case was run
 with round-robin and with balanced prefix-affinity.
 
+<details>
+<summary><b>The four cases: 10× and 100× the trace, 10× the replicas, and a real trace whole</b></summary>
+
 | Scale | Question | Answer |
 |---|---|---|
 | **10× trace length** (8,000 requests) | Peak memory (RSS) and sweep time? | 81 MiB peak per process. One run takes 1.3 s (round-robin) to 2.0 s (balanced affinity), after 8 s to generate the trace. Nothing breaks: a default `kvsim replay` sweep (280 runs, one core) takes minutes. |
@@ -815,9 +890,29 @@ with round-robin and with balanced prefix-affinity.
 | **10× replicas** (80 replicas at 10× load) | Does the cache model stay accurate, or does eviction-order skew add up? | This cannot be answered on a CPU. In the model each replica is its own block pool, so errors cannot add up inside the simulator. Whether real replicas stay matched is what Phase 6 checks, on 2 GPUs. 80 replicas are not tested. What was measured: affinity routing scores every replica on every request, so its run time grew 2.4× (2.0 → 4.8 s for the same 8,000 requests), while round-robin stayed flat (1.3 → 1.4 s). |
 | **A real trace, whole** (AgentX: 53,967 requests, 121.6 M block hashes of 64 tokens, prompts up to 894,371 tokens) | Does it run at a recorded size, and does the cache accounting still hold? | Yes, when the block hashes are shared. Reading the trace takes 81 s and 1.3 GiB, because the reader hashes each distinct block of a session only once. Before that change it would have needed about 8 GiB. One run of 8 replicas takes 3.2 to 5.4 minutes on one core. One replica that never evicts served exactly what the raw file allows, for all 53,967 requests (L1, [report](artifacts/results/l1_agentx_full/report.md)). Cache accounting only, no timing |
 
+</details>
+
 ---
 
 ## Reproducibility
+
+**One command checks it.** `python scripts/reproduce.py` copies the files of the repository to a
+temporary folder and runs twenty-one steps there. It compares every file a step writes with the
+committed one. The steps cover the analysis of each GPU run (from the raw files it left here), the
+grid behind the finding, the session cost table, the analyses made after results were seen, and
+the evidence ledger. It needs a clone of this repository and numpy
+(`pip install -e ".[analysis]"`). It takes about 13 minutes on a 12-thread laptop. `--quick`
+leaves out the three slow steps and takes about a minute. Text and whole numbers must be equal.
+Other numbers must agree to twelve digits. Three steps fit a line with numpy, and the last digits
+of a fit depend on the CPU and on numpy's version. The tool says where that happens. Fields
+that say when and where a file was made are left out of the comparison. Where the script makes one
+more exception, it says so and says why. **Not covered yet:** the first two sweeps (Phase 4 and
+Phase 5), H6, the scale test, the real-trace runs (R1 to R3, and the full-size run L1, whose traces
+are downloaded and not committed), and the stored grids that some analyses start from (T2's three,
+C4's, and that of calibration C). A GPU measurement cannot be made again this way.
+
+<details>
+<summary><b>Where each number comes from, the two engines, one edit to stored outputs, the registration log, and dates</b></summary>
 
 The numbers in this README come from files under `artifacts/results/`. Each file was written by a
 script in `scripts/` or by a GPU notebook. The evidence ledger near the top names the file behind
@@ -847,21 +942,6 @@ V1), one path of vLLM's source tree is written `entrypoints/.../serving.py`, wit
 out. It is a line of the notebooks' check of vLLM's source, not a measurement. In V1's two files it
 is the only edit, and the analysis gives the same bytes with and without it.
 
-**One command checks it.** `python scripts/reproduce.py` copies the files of the repository to a
-temporary folder and runs twenty-one steps there. It compares every file a step writes with the
-committed one. The steps cover the analysis of each GPU run (from the raw files it left here), the
-grid behind the finding, the session cost table, the analyses made after results were seen, and
-the evidence ledger. It needs a clone of this repository and numpy
-(`pip install -e ".[analysis]"`). It takes about 13 minutes on a 12-thread laptop. `--quick`
-leaves out the three slow steps and takes about a minute. Text and whole numbers must be equal.
-Other numbers must agree to twelve digits. Three steps fit a line with numpy, and the last digits
-of a fit depend on the CPU and on numpy's version. The tool says where that happens. Fields
-that say when and where a file was made are left out of the comparison. Where the script makes one
-more exception, it says so and says why. **Not covered yet:** the first two sweeps (Phase 4 and
-Phase 5), H6, the scale test, the real-trace runs (R1 to R3, and the full-size run L1, whose traces
-are downloaded and not committed), and the stored grids that some analyses start from (T2's three,
-C4's, and that of calibration C). A GPU measurement cannot be made again this way.
-
 **The registration log.** Configs and reports in this repository cite `docs/09-hypotheses.md` and
 decision records named ADR. Those are the author's dated working notes, and they are not in this
 repository. What registers a test here is its config file, or its file of predictions under
@@ -869,6 +949,8 @@ repository. What registers a test here is its config file, or its file of predic
 
 **Dates.** Dates in this README are in Indian time (UTC+05:30). A result file stores UTC, so its
 `date_utc` can be one day earlier.
+
+</details>
 
 ---
 
