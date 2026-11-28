@@ -21,12 +21,15 @@ import math
 import os
 import signal
 import sys
+import threading
+import time
 import urllib.parse
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 from . import __version__
-from .eval.sweep import OVER_CAPACITY_MS, crossover_sweep
+from .eval.sweep import OVER_CAPACITY_MS, crossover_sweep, longest_request
+from .profiles import longest_prompt_measured
 from .report import json_report, render_markdown, to_json
 from .service import (
     DEFAULT_TPOT_SLO_MS,
@@ -69,11 +72,7 @@ check did not pass, so the cache model does not predict that engine.
 
 
 def cmd_replay(args: argparse.Namespace) -> int:
-    _check_out(args.out)
-    if args.out and Path(args.out).exists() and Path(args.trace).exists() \
-            and Path(args.out).samefile(args.trace):
-        raise ConfigError("--out is the trace file itself, and the report would replace it. "
-                          "Give another file name.")
+    _check_out(args.out, inputs=(args.trace, args.profile, args.cost_model))
     options = ReplayOptions(
         policies=args.policies,
         replicas=args.replicas,
@@ -89,7 +88,8 @@ def cmd_replay(args: argparse.Namespace) -> int:
         spread=not args.no_spread,
         token_scale=args.token_scale,
     )
-    report = replay(args.trace, options)
+    with _Progress() as progress:
+        report = replay(args.trace, options, progress=progress)
     if not report.calibrated:
         measured = any(report.profile.get(k) for k in ("engine_version", "gpu", "model"))
         print(NOT_CALIBRATED_BANNER if measured else UNCALIBRATED_BANNER, file=sys.stderr)
@@ -98,8 +98,83 @@ def cmd_replay(args: argparse.Namespace) -> int:
     return 0
 
 
+STAGE_NAMES = {"sweep": "sweep", "spread": "firmness check", "edge": "edge check"}
+"""What the stages of a replay are called in its progress lines."""
+
+
+class _Progress:
+    """Say on stderr how far a replay is, once it has run for a while.
+
+    A sweep is hundreds of runs, and with long answers one run can take a minute. The command
+    printed nothing until its report, for hours in such a case. A short run stays silent. The
+    lines come from a thread of their own, so that one long run does not stop them.
+    """
+
+    QUIET_S = 10.0
+    """Nothing is printed in the first seconds."""
+    EVERY_S = 20.0
+    """After that, one line in this time."""
+
+    def __init__(self) -> None:
+        self._start = time.monotonic()
+        self._state: tuple[str, int, int, float] | None = None  # stage, done, total, its start
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def __enter__(self) -> Self:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._stop.set()
+        self._thread.join(timeout=1.0)
+
+    def __call__(self, stage: str, done: int, total: int) -> None:
+        began = time.monotonic() if done == 0 or self._state is None or \
+            self._state[0] != stage else self._state[3]
+        self._state = (stage, done, total, began)
+
+    def _run(self) -> None:
+        if self._stop.wait(self.QUIET_S):
+            return
+        while True:
+            line = self.line(time.monotonic())
+            if line:
+                try:
+                    print(line, file=sys.stderr, flush=True)
+                except (OSError, ValueError):
+                    return
+            if self._stop.wait(self.EVERY_S):
+                return
+
+    def line(self, now: float) -> str | None:
+        """The progress line at this moment, or None before the first stage has begun."""
+        if self._state is None:
+            return f"reading the trace: {_duration(now - self._start)} so far"
+        stage, done, total, began = self._state
+        name = STAGE_NAMES.get(stage, stage)
+        if done == 0:
+            return (f"{name}: the first of {total:,} runs has taken "
+                    f"{_duration(now - began)} so far")
+        left = (now - began) / done * (total - done)
+        return f"{name}: {done:,} of {total:,} runs done, about {_duration(left)} left"
+
+
+def _duration(seconds: float) -> str:
+    """A waiting time in words: seconds, minutes or hours."""
+    if seconds < 90:
+        return f"{max(seconds, 0):.0f} s"
+    if seconds < 5400:
+        return f"{seconds / 60:.0f} minutes"
+    return f"{seconds / 3600:.1f} hours"
+
+
 def cmd_generate(args: argparse.Namespace) -> int:
     _check_out(args.out, required=True)
+    out = Path(args.out)
+    # A file is written under another name and renamed when it is whole, so that a run that is
+    # stopped leaves no trace cut inside a line. A pipe or a device is written as it is.
+    part = out if out.exists() and not out.is_file() else out.with_name(out.name + ".part")
     try:
         workload = AgenticWorkload(
             n_sessions=args.sessions,
@@ -109,14 +184,44 @@ def cmd_generate(args: argparse.Namespace) -> int:
             seed=args.seed,
             n_shared_prefixes=args.system_prompts,
         )
-        summary = workload.write_jsonl(args.out)
+        summary = workload.write_jsonl(part)
+        if part != out:
+            os.replace(part, out)
     except ValueError as exc:
         raise ConfigError(str(exc)) from None
     except OSError as exc:
         raise ConfigError(f"could not write {args.out!r}: {exc}") from None
+    finally:
+        if part != out:
+            part.unlink(missing_ok=True)
     print(to_json(summary, indent=2))
     print(f"\nwrote {args.out}")
     return 0
+
+
+MAX_CROSSOVER_SESSIONS = 100_000
+"""`kvsim crossover` holds each generated trace in memory, so its length is bounded."""
+
+
+def _beyond_the_measured_range(profile: str | None, sharing: list[float],
+                               block_size: int) -> str | None:
+    """Say when the crossover traffic has prompts longer than the profile was timed on.
+
+    The shared prompt grows with the sharing ratio. At 0.9 a prompt has about 8,000 tokens, and
+    a profile timed on prompts of up to 2,000 gives such a prompt a time it never measured.
+    `kvsim replay` says this in its report, and this command had no word for it.
+    """
+    measured = longest_prompt_measured(profile) if profile else None
+    if measured is None:
+        return None
+    longest = {ratio: longest_request(ratio, block_size)[0] for ratio in sharing}
+    over = sorted(ratio for ratio, tokens in longest.items() if tokens > measured)
+    if not over:
+        return None
+    return (f"Warning: outside the measured range. At a sharing of "
+            f"{', '.join(f'{r:g}' for r in over)} the prompts have up to "
+            f"{max(longest[r] for r in over):,} tokens, and this profile was timed on prompts of "
+            f"up to {measured:,}. Their timings are extrapolated.")
 
 
 def cmd_crossover(args: argparse.Namespace) -> int:
@@ -127,13 +232,19 @@ def cmd_crossover(args: argparse.Namespace) -> int:
     rates = _floats(args.rates, "--rates")
     if not all(x > 0 for x in rates):
         raise ConfigError("--rates must be numbers above 0, in sessions per second")
-    for flag, value in (("--replicas", args.replicas), ("--seeds", args.seeds),
-                        ("--sessions", args.sessions)):
+    for flag, value, most in (("--replicas", args.replicas, None),
+                              ("--seeds", args.seeds, MAX_SEEDS),
+                              ("--sessions", args.sessions, MAX_CROSSOVER_SESSIONS)):
         if value < 1:
             raise ConfigError(f"{flag} must be at least 1")
-    _check_out(args.out)
+        if most is not None and value > most:
+            raise ConfigError(f"{flag} can be at most {most:,}, got {value:,}")
+    _check_out(args.out, inputs=(args.profile,))
     profile = load_profile(args.profile)
     check_fleet(args.replicas, profile)
+    beyond = _beyond_the_measured_range(args.profile, sharing, profile.block_size)
+    if beyond:
+        print(beyond, file=sys.stderr, flush=True)
     try:
         rows = crossover_sweep(
             policies=names,
@@ -151,10 +262,13 @@ def cmd_crossover(args: argparse.Namespace) -> int:
               file=sys.stderr)
     over = sum(bool(row.get("over_capacity")) for row in rows)
     if over:
+        why = ("The fleet is far over its capacity there, so the winner is only the policy that "
+               "queues least. Use lower --rates or more --replicas.")
+        if beyond:
+            why += (" With prompts longer than the profile was timed on, one prompt alone can "
+                    "take that long: see the first warning.")
         print(f"Warning: in {over} of {len(rows)} cells even the best policy has a p95 time to "
-              f"first token above {OVER_CAPACITY_MS / 1000:g} s. The fleet is far over its "
-              "capacity there, so the winner is only the policy that queues least. Use lower "
-              "--rates or more --replicas.", file=sys.stderr)
+              f"first token above {OVER_CAPACITY_MS / 1000:g} s. {why}", file=sys.stderr)
     payload: dict[str, Any] = {"profile": profile.provenance(), "crossover": rows}
     _emit(to_json(payload, indent=2), args.out)
     return 0
@@ -213,15 +327,17 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
         least = 0 if flag == "--prefill-cached" else 1  # 0: no prompt is timed after a prefix
         if any(v < least for v in values):
             raise ConfigError(f"{flag} must be whole numbers of at least {least}")
-    for flag, value, least in (("--reps", args.reps, 1),
-                               ("--check-sessions", args.check_sessions, 1),
-                               ("--check-turns", args.check_turns, 1),
-                               ("--kv-blocks", args.kv_blocks, 2),
-                               ("--block-size", args.block_size, 1),
-                               ("--max-num-seqs", args.max_num_seqs, 1),
-                               ("--seed", args.seed, 0)):
+    for flag, value, least, most in (("--reps", args.reps, 1, 100),
+                                     ("--check-sessions", args.check_sessions, 1, 10_000),
+                                     ("--check-turns", args.check_turns, 1, 1_000),
+                                     ("--kv-blocks", args.kv_blocks, 2, None),
+                                     ("--block-size", args.block_size, 1, None),
+                                     ("--max-num-seqs", args.max_num_seqs, 1, None),
+                                     ("--seed", args.seed, 0, None)):
         if value is not None and value < least:
             raise ConfigError(f"{flag} must be at least {least}")
+        if value is not None and most is not None and value > most:
+            raise ConfigError(f"{flag} can be at most {most:,}, got {value:,}")
     if not (math.isfinite(args.timeout) and args.timeout > 0):
         raise ConfigError("--timeout must be a number of seconds above 0")
     if not (math.isfinite(args.max_error) and args.max_error >= 0):
@@ -338,14 +454,27 @@ def _api_key(args: argparse.Namespace) -> str | None:
 
 
 def _say(*parts: object) -> None:
-    """A progress line, written at once: through a pipe nothing would show until the end."""
-    print(*parts, flush=True)
+    """A progress line, written at once: through a pipe nothing would show until the end.
+
+    A reader that has closed the pipe, as `| head` does, must not end a calibration: the lines
+    are then dropped, and the run goes on to write its profile.
+    """
+    try:
+        print(*parts, flush=True)
+    except BrokenPipeError:
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (OSError, ValueError):
+            pass
 
 
 def cmd_profiles(args: argparse.Namespace) -> int:
     """List the measured profiles, or say how far a setup is from the nearest one."""
     from .profiles import measured_profiles, nearest, render_distance, render_list, setup_of
 
+    for flag, value in (("--block-size", args.block_size), ("--max-num-seqs", args.max_num_seqs)):
+        if value is not None and value < 1:
+            raise ConfigError(f"{flag} must be at least 1")
     given = {"gpu": args.gpu, "model": args.model, "engine_version": args.engine_version,
              "block_size": args.block_size, "max_num_seqs": args.max_num_seqs}
     if args.engine:
@@ -379,10 +508,28 @@ def cmd_profiles(args: argparse.Namespace) -> int:
     return 0
 
 
+def _whole(text: str) -> int:
+    """A whole number given for an option. `int` alone reads 1_0 as 10."""
+    if "_" in text:
+        raise ValueError(text)
+    return int(text)
+
+
+def _number(text: str) -> float:
+    """A number given for an option. `float` alone reads 1_0 as 10."""
+    if "_" in text:
+        raise ValueError(text)
+    return float(text)
+
+
+# argparse names the type in its message: "invalid int value: 'abc'".
+_whole.__name__, _number.__name__ = "int", "float"
+
+
 def _ints(spec: str, flag: str) -> tuple[int, ...]:
     """Parse a comma-separated list of integers given for `flag`."""
     try:
-        values = tuple(int(x) for x in spec.split(",") if x.strip())
+        values = tuple(_whole(x.strip()) for x in spec.split(",") if x.strip())
     except ValueError:
         raise ConfigError(f"could not parse {flag} {spec!r}; use e.g. '1,2,4,8'") from None
     if not values:
@@ -393,7 +540,7 @@ def _ints(spec: str, flag: str) -> tuple[int, ...]:
 def _floats(spec: str, flag: str) -> tuple[float, ...]:
     """Parse a comma-separated list of finite numbers given for `flag`."""
     try:
-        values = tuple(float(x) for x in spec.split(",") if x.strip())
+        values = tuple(_number(x.strip()) for x in spec.split(",") if x.strip())
     except ValueError:
         raise ConfigError(f"could not parse {flag} {spec!r}. Use numbers such as "
                           "'0.1,0.5'") from None
@@ -404,13 +551,28 @@ def _floats(spec: str, flag: str) -> tuple[float, ...]:
     return values
 
 
-def _check_out(out: str | None, *, required: bool = False) -> None:
-    """Refuse an output path that cannot be written, before anything runs."""
+def _check_out(out: str | None, *, required: bool = False,
+               inputs: tuple[str | None, ...] = ()) -> None:
+    """Refuse an output path that cannot be written, before anything runs.
+
+    Args:
+        inputs: What the command reads: a trace, a profile, a cost model. Each can be a file or
+            a shipped name. The output must not be one of those files, or it would replace it.
+    """
     if not out:
         if required:
             raise ConfigError("--out needs a file name")
         return
     path = Path(out)
+    for given in inputs:
+        try:
+            same = bool(given) and path.exists() and Path(given).is_file() \
+                and path.samefile(given)
+        except OSError:
+            same = False
+        if same:
+            raise ConfigError(f"--out {out!r} is a file this command reads, and the output "
+                              "would replace it. Give another file name.")
     if path.is_dir():
         raise ConfigError(f"--out {out!r} is a folder. Give a file name.")
     if not path.parent.exists():
@@ -460,29 +622,29 @@ def build_parser() -> argparse.ArgumentParser:
                         "(its own is 1)")
     r.add_argument("--replicas", default="1-8",
                    help="replica counts to try: a range such as 1-8, or a list such as 1,2,4")
-    r.add_argument("--seeds", type=int, default=5,
+    r.add_argument("--seeds", type=_whole, default=5,
                    help="how many times each policy and replica count is run, each with another "
                         "seed for the policies' random tie-breaks (default: %(default)s, at most "
                         f"{MAX_SEEDS:,}). A configuration meets the target only if every run does")
-    r.add_argument("--block-size", type=int, default=None,
+    r.add_argument("--block-size", type=_whole, default=None,
                    help="tokens in one cache block (default: the profile's). A value that is "
                         "not the profile's is refused")
     r.add_argument("--format-in", default="vllm-jsonl", choices=sorted(adapters.REGISTRY),
                    help="the kind of file the trace is (default: %(default)s)")
-    r.add_argument("--token-scale", type=float, default=None,
+    r.add_argument("--token-scale", type=_number, default=None,
                    help="factor on every token count, for the agentx, bailian and mooncake "
                         "formats (default: the reader's own, 1/32 for agentx and 1 otherwise)")
     r.add_argument("--cost-model", default=None,
                    help="path to a cost_model.yaml, or 'default' for the shipped, cited one")
     r.add_argument("--profile", default=None, help=PROFILE_HELP)
-    r.add_argument("--ttft-slo-ms", type=float, default=None,
+    r.add_argument("--ttft-slo-ms", type=_number, default=None,
                    help="p95 time to first token allowed, in ms; replaces the cost model's limit")
-    r.add_argument("--tpot-slo-ms", type=float, default=None,
+    r.add_argument("--tpot-slo-ms", type=_number, default=None,
                    help="p95 time per output token allowed, in ms; replaces the cost model's "
                         f"`tpot_p95_ms` (default: the cost model's, or {DEFAULT_TPOT_SLO_MS:g} "
                         "when it sets none, the limit MLPerf pairs with a 2 s first token). 0 "
                         "sizes on the first token alone")
-    r.add_argument("--gpu-price-usd", type=float, default=None,
+    r.add_argument("--gpu-price-usd", type=_number, default=None,
                    help="price of one GPU per hour in US dollars; replaces the cost model's")
     r.add_argument("--format", default="md", choices=("md", "json"),
                    help="the report as Markdown, or as JSON with the same warnings in `notes`")
@@ -497,19 +659,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     g = sub.add_parser("generate", help="write a synthetic agentic trace")
     g.add_argument("--out", required=True, help="the file to write, in the vllm-jsonl format")
-    g.add_argument("--sessions", type=int, default=200,
+    g.add_argument("--sessions", type=_whole, default=200,
                    help="how many conversations (default: %(default)s)")
-    g.add_argument("--turns", type=int, default=6,
+    g.add_argument("--turns", type=_whole, default=6,
                    help="requests in each conversation; each re-sends all that came before "
                         "(default: %(default)s)")
-    g.add_argument("--sharing", type=float, default=0.6,
+    g.add_argument("--sharing", type=_number, default=0.6,
                    help="share of an average prompt that is the shared system prompt, from 0 to "
                         "below 1 (default: %(default)s)")
-    g.add_argument("--rate", type=float, default=10.0,
+    g.add_argument("--rate", type=_number, default=10.0,
                    help="new conversations per second (default: %(default)s)")
-    g.add_argument("--system-prompts", type=int, default=1,
+    g.add_argument("--system-prompts", type=_whole, default=1,
                    help="distinct shared system prompts (tenants), drawn Zipf-like per session")
-    g.add_argument("--seed", type=int, default=0,
+    g.add_argument("--seed", type=_whole, default=0,
                    help="seed of the arrival times: the same seed gives the same file "
                         "(default: %(default)s)")
     g.set_defaults(func=cmd_generate)
@@ -521,11 +683,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="shared-prompt shares to try, each from 0 to below 1")
     c.add_argument("--rates", default="4,8,16,32",
                    help="loads to try, in new conversations per second")
-    c.add_argument("--replicas", type=int, default=4,
+    c.add_argument("--replicas", type=_whole, default=4,
                    help="the one fleet size every cell runs on (default: %(default)s)")
-    c.add_argument("--seeds", type=int, default=3,
+    c.add_argument("--seeds", type=_whole, default=3,
                    help="runs of each cell, each with another seed (default: %(default)s)")
-    c.add_argument("--sessions", type=int, default=150,
+    c.add_argument("--sessions", type=_whole, default=150,
                    help="conversations in each generated trace (default: %(default)s)")
     c.add_argument("--profile", default=None, help=PROFILE_HELP)
     c.add_argument("--out", default=None, help="write the JSON to this file, not to the screen")
@@ -535,8 +697,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--gpu", default=None, help='as nvidia-smi names it, e.g. "Tesla T4"')
     p.add_argument("--model", default=None, help="the served model, e.g. Qwen/Qwen3-4B")
     p.add_argument("--engine-version", default=None, help="vLLM's version, e.g. 0.30.0")
-    p.add_argument("--block-size", type=int, default=None, help="tokens in one cache block")
-    p.add_argument("--max-num-seqs", type=int, default=None,
+    p.add_argument("--block-size", type=_whole, default=None, help="tokens in one cache block")
+    p.add_argument("--max-num-seqs", type=_whole, default=None,
                    help="the engine's limit on requests in one batch")
     p.add_argument("--engine", default=None,
                    help="a running vLLM to read the model, version, block size and max_num_seqs "
@@ -557,11 +719,11 @@ def build_parser() -> argparse.ArgumentParser:
     cal.add_argument("--gpu", default=None, help="GPU name for the profile (default: nvidia-smi "
                      "when the engine is local)")
     cal.add_argument("--name", default=None, help="profile name (default: gpu-model-vllmVERSION)")
-    cal.add_argument("--kv-blocks", type=int, default=None,
+    cal.add_argument("--kv-blocks", type=_whole, default=None,
                      help="KV capacity in blocks, if the engine does not report it")
-    cal.add_argument("--block-size", type=int, default=None,
+    cal.add_argument("--block-size", type=_whole, default=None,
                      help="tokens in one cache block, if the engine does not report it")
-    cal.add_argument("--max-num-seqs", type=int, default=None,
+    cal.add_argument("--max-num-seqs", type=_whole, default=None,
                      help="the engine's batch limit, if the engine does not report it")
     cal.add_argument("--prefill-lengths", default="64,128,256,512,768,1024,1536,2048",
                      help="prompt lengths timed with nothing cached (default: %(default)s)")
@@ -569,26 +731,26 @@ def build_parser() -> argparse.ArgumentParser:
                      help="cached-prefix lengths: new tokens are timed after each (0 = none)")
     cal.add_argument("--prefill-new", default="64,256,704",
                      help="new-token counts timed after each cached prefix")
-    cal.add_argument("--reps", type=int, default=3,
+    cal.add_argument("--reps", type=_whole, default=3,
                      help="repeats of every timing cell; the profile keeps the fit of each")
     cal.add_argument("--decode-batches", default="1,2,4,8,16",
                      help="how many requests decode at once in each cell (default: %(default)s)")
     cal.add_argument("--decode-contexts", default="32,512,1024",
                      help="prompt lengths for the decode cells: they fit the context term")
-    cal.add_argument("--decode-tokens", type=int, default=64,
+    cal.add_argument("--decode-tokens", type=_whole, default=64,
                      help="tokens generated in each decode cell (at least 10)")
-    cal.add_argument("--check-sessions", type=int, default=16,
+    cal.add_argument("--check-sessions", type=_whole, default=16,
                      help="conversations in the cache check (default: %(default)s)")
-    cal.add_argument("--check-turns", type=int, default=3,
+    cal.add_argument("--check-turns", type=_whole, default=3,
                      help="requests in each of them (default: %(default)s)")
-    cal.add_argument("--max-error", type=float, default=0.05,
+    cal.add_argument("--max-error", type=_number, default=0.05,
                      help="largest relative hit-rate error that still counts as calibrated")
     cal.add_argument("--token-range", default="1000,30000",
                      help="token ids for the random prompts, LO,HI (must be valid for the model)")
-    cal.add_argument("--seed", type=int, default=None,
+    cal.add_argument("--seed", type=_whole, default=None,
                      help="seed of the random prompts (default: a new one each run, so that the "
                           "engine's cache cannot hold them from an earlier run)")
-    cal.add_argument("--timeout", type=float, default=600.0, help="per-request timeout, seconds")
+    cal.add_argument("--timeout", type=_number, default=600.0, help="per-request timeout, seconds")
     cal.set_defaults(func=cmd_calibrate)
     return parser
 
@@ -623,9 +785,22 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     _text_streams()
     try:
-        return int(args.func(args))
+        code = int(args.func(args))
+        sys.stdout.flush()  # a reader that closed the pipe is found here, not at exit
+        return code
     except ConfigError as exc:
         raise SystemExit(f"error: {exc}") from None
+    except KeyboardInterrupt:
+        print("stopped.", file=sys.stderr)
+        return 130
+    except BrokenPipeError:
+        # The reader of the output closed it, as `| head` does. Python would say so once more
+        # when it closes stdout, so stdout is pointed away first.
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (OSError, ValueError):
+            pass
+        return 141
     except MemoryError:
         raise SystemExit(OUT_OF_MEMORY.get(
             args.command,

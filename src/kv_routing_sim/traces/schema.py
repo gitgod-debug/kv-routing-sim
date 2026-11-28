@@ -66,6 +66,10 @@ class TraceStats:
     # For a log read by field names: which of the log's own names each part was read from, most
     # used first. It is for the report, and is not written into a results header.
     fields_read: dict[str, list[str]] = field(default_factory=dict)
+    # For a log read by field names: what only the whole prompt can tell, counted by the reader
+    # because a request keeps the hashes of its full blocks and nothing of the rest. It is for
+    # the report, and is not written into a results header.
+    content_facts: dict[str, int] | None = None
 
     def skip(self, reason: str) -> None:
         self.skipped_lines += 1

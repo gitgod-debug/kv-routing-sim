@@ -26,6 +26,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -48,6 +49,20 @@ DEFAULT_DECODE_BATCHES = (1, 2, 4, 8, 16)
 DEFAULT_DECODE_CONTEXTS = (32, 512, 1024)  # prompt lengths for the decode cells: the context term
 DECODE_SKIP_TOKENS = 8  # gaps are timed from this token on: past every prefill in the batch
 MIN_DECODE_TOKENS = DECODE_SKIP_TOKENS + 2  # one gap after the skipped tokens
+
+
+SAY_WAIT_AFTER_S = 15.0  # a wait for the engine to come to rest is said after this long
+SAY_PROGRESS_EVERY_S = 30.0  # the timing stages say how far they are, this often
+MIN_STEP_S = 1e-4
+"""No engine generates the tokens of one answer faster than this apart. Tokens that arrive faster
+were held back somewhere and passed on together."""
+COALESCED_GAP = 0.1
+"""A gap between two tokens is "none" when it is under this share of the request's mean gap."""
+COALESCED_SHARE = 0.3
+"""More than this share of such gaps in a typical request: the stream arrives in bursts."""
+PREFILL_FIT_FLOOR = 0.8
+"""The least R² of the prefill fit. On the T4 runs stored in this repository it was 0.96 to
+0.999. One request that is seconds slower than the rest brings it near 0."""
 
 
 class CalibrationError(RuntimeError):
@@ -81,6 +96,31 @@ def _counters(text: str) -> dict[str, float | None]:
     return {k: metric(text, fam) for k, fam in _COUNTERS.items()}
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is refused, with the address it points to.
+
+    Followed, a POST would arrive as a GET, and the API key would be sent to the address that the
+    redirect names.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise CalibrationError(
+            f"{req.full_url} answers with a redirect (HTTP {code}) to {newurl}. Give --engine "
+            "the address that the engine itself answers at.")
+
+
+def proxy_from_environment(base: str) -> str | None:
+    """The proxy that requests to this address go through, or None. Without a user or password."""
+    parts = urllib.parse.urlsplit(base)
+    try:
+        proxy = urllib.request.getproxies().get(parts.scheme)
+        if not proxy or urllib.request.proxy_bypass(parts.hostname or ""):
+            return None
+    except (OSError, ValueError):
+        return None
+    return proxy.rsplit("@", 1)[-1]
+
+
 class Engine:
     """A running vLLM server, reached over HTTP. Every call has a timeout and none retries."""
 
@@ -92,6 +132,9 @@ class Engine:
         self.timeout_s = timeout_s
         self.poll_s = poll_s  # between /metrics scrapes while waiting for the engine to settle
         self.api_key = api_key
+        self._opener = urllib.request.build_opener(_NoRedirect)
+        # Where a long wait is said, when the caller wants it said.
+        self.log: Callable[[str], None] | None = None
         # Prompt tokens of every completion sent. The engine counts the same in its query counter,
         # so a counter that moved by more says that something else was sending requests.
         self.prompt_tokens_sent = 0
@@ -108,7 +151,7 @@ class Engine:
         try:
             req = urllib.request.Request(self.base + path, data=data, method=method,
                                          headers=self._headers(data is not None))
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with self._opener.open(req, timeout=timeout) as resp:
                 return resp.status, resp.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as exc:
             return exc.code, exc.read().decode("utf-8", "replace")
@@ -125,8 +168,9 @@ class Engine:
     def stream(self, model: str, ids: list[int], max_tokens: int) -> dict[str, Any]:
         """Run one streamed completion and record its send time, chunk arrival times and usage.
 
-        Nothing is raised: what went wrong is in the record's "error". A line of the stream that
-        is not an object, such as a keep-alive, is passed over.
+        What went wrong is in the record's "error", and only a redirect is raised. A line of the
+        stream that is not an object, such as a keep-alive, is passed over. The timeout is for
+        the whole request: a stream that sends keep-alives and no token would never be idle.
         """
         body = {"model": model, "prompt": ids, "max_tokens": max_tokens, "temperature": 0.0,
                 "ignore_eos": True, "stream": True, "stream_options": {"include_usage": True}}
@@ -136,8 +180,12 @@ class Engine:
         rec: dict[str, Any] = {"t_send": time.perf_counter(), "t_first": None, "t_last": None,
                                "t_chunks": [], "usage": None, "error": None}
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            with self._opener.open(req, timeout=self.timeout_s) as resp:
                 for raw in resp:
+                    if time.perf_counter() - rec["t_send"] > self.timeout_s:
+                        rec["error"] = (f"no answer within {self.timeout_s:g} s (--timeout), "
+                                        "though the stream stayed open")
+                        break
                     line = raw.strip()
                     if not line.startswith(b"data:"):
                         continue
@@ -171,7 +219,7 @@ def settled_metrics(engine: Engine, *, max_wait_s: float = 180.0) -> str:
 
     Stats reach /metrics a moment after the tokens they describe, so an early read under-counts.
     """
-    t0, prev = time.monotonic(), None
+    t0, prev, said = time.monotonic(), None, False
     while True:
         text = engine.metrics()
         busy = ((metric(text, "vllm:num_requests_running") or 0)
@@ -179,10 +227,17 @@ def settled_metrics(engine: Engine, *, max_wait_s: float = 180.0) -> str:
         now = _counters(text)
         if busy == 0 and now == prev:
             return text
-        if time.monotonic() - t0 > max_wait_s:
+        waited = time.monotonic() - t0
+        if waited > max_wait_s:
             raise CalibrationError(
                 f"the engine never settled within {max_wait_s:.0f} s: requests kept running or "
-                "waiting. Something else is sending requests to it. Calibrate an idle engine.")
+                "waiting, or its counters kept moving. Something else is sending requests to "
+                "it, or more than one engine answers at this address, as behind a load "
+                "balancer. Calibrate one idle engine, reached directly.")
+        if waited > SAY_WAIT_AFTER_S and not said and engine.log is not None:
+            engine.log("         waiting for the engine to come to rest: requests are running, "
+                       f"or its counters keep moving (up to {max_wait_s:.0f} s)")
+            said = True
         prev = now
         time.sleep(engine.poll_s)
 
@@ -279,8 +334,16 @@ def probe(engine: Engine, *, model: str | None = None, kv_blocks: int | None = N
 
     code, body = engine.request("GET", "/v1/models")
     if code in (401, 403):
-        raise CalibrationError(f"GET /v1/models returned HTTP {code}: the engine wants an API "
-                               "key. Give it with --api-key.")
+        raise CalibrationError(
+            f"GET /v1/models returned HTTP {code}: the engine did not take the API key. Check "
+            "--api-key (or VLLM_API_KEY)." if engine.api_key else
+            f"GET /v1/models returned HTTP {code}: the engine wants an API key. Give it with "
+            "--api-key.")
+    proxy = proxy_from_environment(engine.base)
+    if proxy:
+        notes.append(f"requests go through the proxy {proxy}, set in the environment. If the "
+                     "engine can be reached without it, add its host to no_proxy: a proxy that "
+                     "holds a stream back spoils the timings")
     listed_models = _json_object(body).get("data") if code == 200 else None
     models = [m for m in listed_models if isinstance(m, dict) and m.get("id")] \
         if isinstance(listed_models, list) else []
@@ -379,11 +442,31 @@ def _check(rec: dict[str, Any], prompt_tokens: int, max_tokens: int) -> str | No
     return None
 
 
+class _Pace:
+    """Say how far a timing stage is, at most once in `SAY_PROGRESS_EVERY_S`.
+
+    On a GPU the stages take minutes, and the command printed nothing between their results.
+    """
+
+    def __init__(self, log: Callable[[str], None] | None, what: str, total: int) -> None:
+        self.log, self.what, self.total = log, what, total
+        self.done, self.last = 0, time.monotonic()
+
+    def step(self) -> None:
+        self.done += 1
+        now = time.monotonic()
+        if self.log is not None and self.done < self.total \
+                and now - self.last >= SAY_PROGRESS_EVERY_S:
+            self.log(f"         {self.what}: {self.done} of {self.total} timed")
+            self.last = now
+
+
 def measure_prefill(engine: Engine, info: EngineInfo, rng: random.Random, *,
                     lengths: tuple[int, ...], reps: int, token_range: tuple[int, int],
                     cached: tuple[int, ...] = (), new: tuple[int, ...] = (),
                     notes: list[str] | None = None,
-                    cold_check: bool = False) -> list[dict[str, float]]:
+                    cold_check: bool = False,
+                    log: Callable[[str], None] | None = None) -> list[dict[str, float]]:
     """Measure TTFT from sequential prompts with one output token.
 
     Cold prompts of each length come first, then `new` tokens after each `cached` prefix, which a
@@ -421,10 +504,13 @@ def measure_prefill(engine: Engine, info: EngineInfo, rng: random.Random, *,
                 "ttft_s": rec["t_first"] - rec["t_send"]}
 
     points = []
+    pairs = sum(1 for c in prefixes for n in new if n > 0 and c + n <= cap)
+    pace = _Pace(log, "prefill requests", reps * (len(lengths) + pairs))
     for rep in range(reps):
         before = settled_metrics(engine) if cold_check and rep == 0 else None
         for n in lengths:
             points.append(timed(_prompt(rng, n, token_range), 0, f"{n} cold tokens", rep))
+            pace.step()
         if before is not None:
             hits = _delta(before, settled_metrics(engine), "hits")
             if hits > 0:
@@ -441,6 +527,7 @@ def measure_prefill(engine: Engine, info: EngineInfo, rng: random.Random, *,
                     raise CalibrationError(f"warming a {c}-token prefix failed: {why}")
                 points.append(timed(prefix + _prompt(rng, n, token_range), c,
                                     f"{n} new tokens after {c} cached", rep))
+                pace.step()
     return points
 
 
@@ -469,10 +556,33 @@ def decode_cells(info: EngineInfo, batches: tuple[int, ...], contexts: tuple[int
     return cells
 
 
+def _together(recs: list[dict[str, Any]]) -> int:
+    """How many requests of a cell had their first token before any of them had its last.
+
+    Requests that run in one batch all start within the first steps. One that gets its first
+    token only after another has finished was waiting: the engine's limit on requests in a
+    batch, or a limit on connections in front of it, is below the size of the cell.
+    """
+    first_end = min(r["t_chunks"][-1] for r in recs)
+    return sum(r["t_first"] <= first_end for r in recs)
+
+
+def _coalesced(chunks: list[float], skip: int) -> float:
+    """The share of the timed gaps of one request that are almost no gap at all.
+
+    Tokens leave an engine one step apart. Where a proxy holds the stream back and passes it on
+    a buffer at a time, most tokens arrive in the same instant as the one before.
+    """
+    gaps = [b - a for a, b in zip(chunks[skip:], chunks[skip + 1:], strict=False)]
+    mean = sum(gaps) / len(gaps)
+    return sum(g < COALESCED_GAP * mean for g in gaps) / len(gaps) if mean > 0 else 1.0
+
+
 def measure_decode(engine: Engine, info: EngineInfo, rng: random.Random, *,
                    batches: tuple[int, ...], contexts: tuple[int, ...], output_tokens: int,
                    token_range: tuple[int, int], skip: int = DECODE_SKIP_TOKENS,
-                   reps: int = 1) -> list[dict[str, Any]]:
+                   reps: int = 1,
+                   log: Callable[[str], None] | None = None) -> list[dict[str, Any]]:
     """Measure the decode step time for each context length and batch size that fits the cache.
 
     A cell is b concurrent requests of L random tokens. A request's step is its mean gap from token
@@ -482,24 +592,43 @@ def measure_decode(engine: Engine, info: EngineInfo, rng: random.Random, *,
 
     A request that fails stops the run with its reason, as in the prefill stage. Going on would
     wait a full timeout in every later cell of an engine that has stopped answering, and a
-    repeat that lost cells would be fitted as if it were whole.
+    repeat that lost cells would be fitted as if it were whole. A cell whose requests did not
+    run together stops the run too: its step would be that of a smaller batch.
     """
     rows = []
+    cells = decode_cells(info, batches, contexts, output_tokens)
+    pace = _Pace(log, "decode cells", reps * len(cells))
     for rep in range(reps):
-        for L, b in decode_cells(info, batches, contexts, output_tokens):
-            before = settled_metrics(engine)
-            prompts = [_prompt(rng, L, token_range) for _ in range(b)]
-            with ThreadPoolExecutor(max_workers=b) as pool:
-                recs = list(pool.map(
-                    lambda ids: engine.stream(info.model, ids, output_tokens), prompts))
-            for r in recs:
-                why = _check(r, L, output_tokens)
-                if why is None and len(r["t_chunks"]) != output_tokens:
-                    why = (f"{output_tokens} tokens came in {len(r['t_chunks'])} pieces of the "
-                           "stream, so the time between two tokens cannot be read from it")
-                if why:
-                    raise CalibrationError(f"decode request ({b} at once, {L} prompt tokens) "
-                                           f"failed: {why}")
+        for L, b in cells:
+            # A cell whose requests did not run together is measured once more: one connection
+            # that was made late does this too, and that does not happen twice.
+            for attempt in (1, 2):
+                before = settled_metrics(engine)
+                prompts = [_prompt(rng, L, token_range) for _ in range(b)]
+                with ThreadPoolExecutor(max_workers=b) as pool:
+                    recs = list(pool.map(
+                        lambda ids: engine.stream(info.model, ids, output_tokens), prompts))
+                for r in recs:
+                    why = _check(r, L, output_tokens)
+                    if why is None and len(r["t_chunks"]) != output_tokens:
+                        why = (f"{output_tokens} tokens came in {len(r['t_chunks'])} pieces of "
+                               "the stream, so the time between two tokens cannot be read from "
+                               "it")
+                    if why:
+                        raise CalibrationError(f"decode request ({b} at once, {L} prompt "
+                                               f"tokens) failed: {why}")
+                together = _together(recs)
+                if together == b:
+                    break
+                if attempt == 2:
+                    raise CalibrationError(
+                        f"decode cell ({b} at once, {L} prompt tokens): only {together} of the "
+                        f"{b} requests ran together, in two tries. The others got their first "
+                        "token after one of these had its last, so they waited: for a place in "
+                        f"the engine's batch (its max_num_seqs is below {b}), or for a "
+                        "connection (a limit in front of the engine). The cell's time would be "
+                        "that of a smaller batch. Pass --max-num-seqs with the engine's own "
+                        "value, which keeps --decode-batches within it.")
             preemptions = _delta(before, settled_metrics(engine), "preemptions")
             steps = sorted((r["t_chunks"][-1] - r["t_chunks"][skip])
                            / (len(r["t_chunks"]) - 1 - skip) for r in recs)
@@ -512,9 +641,12 @@ def measure_decode(engine: Engine, info: EngineInfo, rng: random.Random, *,
                 "step_s": statistics.median(steps),
                 "requests_ok": len(steps), "preemptions": preemptions,
                 "token_time_share": round(statistics.median(shares), 6),
+                "coalesced_gap_share": round(statistics.median(
+                    _coalesced(r["t_chunks"], skip) for r in recs), 4),
                 # A cell that preempted timed recomputation, not decode steps.
                 "valid": preemptions == 0,
             })
+            pace.step()
     return rows
 
 
@@ -707,6 +839,33 @@ def _slug(s: str) -> str:
 STREAMED_SHARE = 0.01
 """A streamed answer spends more of its time than this between its first and its last token."""
 
+
+def stream_held_back(decode: list[dict[str, Any]]) -> str | None:
+    """Say how the decode cells show a stream that was held back, or None if they do not.
+
+    Three signs, each of the typical cell: almost none of a request's time lies between its
+    first and its last token (the answer came in one piece), the tokens are closer together
+    than any engine generates them (the same, on a fast engine), or most tokens arrive in the
+    same instant as the one before (the answer came a buffer at a time). A profile fitted from
+    such a stream has a decode step that is too short, by any factor.
+    """
+    def typical(key: str) -> float | None:
+        values = [r[key] for r in decode if r.get(key) is not None]
+        return statistics.median(values) if values else None
+
+    share, step, joined = (typical("token_time_share"), typical("step_s"),
+                           typical("coalesced_gap_share"))
+    if share is not None and share < STREAMED_SHARE:
+        return ("less than a hundredth of a request's time lies between its first and its last "
+                "token")
+    if step is not None and step < MIN_STEP_S:
+        return (f"they came {step * 1e6:.0f} microseconds apart, which is faster than an "
+                "engine generates them")
+    if joined is not None and joined > COALESCED_SHARE:
+        return (f"in a typical request {joined:.0%} of them came in the same instant as the "
+                "token before")
+    return None
+
 MIN_TOKEN_IDS = 1000
 """Random prompts must differ. A range of fewer ids makes prompts that share their blocks."""
 
@@ -800,27 +959,53 @@ def calibrate(engine: Engine, *, model: str | None = None, gpu: str | None = Non
             "runs on another machine")
     log(f"seed     {seed}" + (" (drawn for this run)" if drawn else ""))
 
+    engine.log = log
     prefill_notes: list[str] = []
+    at_rest, sent_before = settled_metrics(engine), engine.prompt_tokens_sent
     prefill = measure_prefill(engine, info, rng, lengths=prefill_lengths, reps=reps,
                               token_range=token_range, cached=prefill_cached, new=prefill_new,
-                              notes=prefill_notes, cold_check=True)
+                              notes=prefill_notes, cold_check=True, log=log)
     decode = measure_decode(engine, info, rng, batches=decode_batches, contexts=decode_contexts,
-                            output_tokens=decode_tokens, token_range=token_range, reps=reps)
-    shares = [r["token_time_share"] for r in decode if r.get("token_time_share") is not None]
-    if shares and statistics.median(shares) < STREAMED_SHARE:
+                            output_tokens=decode_tokens, token_range=token_range, reps=reps,
+                            log=log)
+    held_back = stream_held_back(decode)
+    if held_back:
         raise CalibrationError(
-            "the tokens of each answer arrived together: less than a hundredth of a request's "
-            "time lies between its first and its last token. Something between this machine "
-            "and the engine holds the stream back and passes it on in one piece, as a proxy "
-            "that buffers does. The time between tokens cannot be measured through it. Run the "
-            "command where it reaches the engine directly.")
+            f"the tokens of the answers did not arrive one by one: {held_back}. Something "
+            "between this machine and the engine holds the stream back and passes it on in "
+            "pieces, as a proxy that buffers does. The time between tokens cannot be measured "
+            "through it. Run the command where it reaches the engine directly.")
+    # The engine counts every prompt token it is asked for. The check below compares that count
+    # for its own requests, and this one does it for the timing: other traffic that stops
+    # before the check has still been in every timing. A run that preempted can count a prompt
+    # twice, so there only too few is a sign.
+    counted = _delta(at_rest, settled_metrics(engine), "queries")
+    sent = engine.prompt_tokens_sent - sent_before
+    preempted = any(r.get("preemptions") for r in decode)
+    if counted > sent and not preempted:
+        raise CalibrationError(
+            f"the engine counted {counted:,.0f} prompt tokens during the timing, and this "
+            f"command sent {sent:,}. Something else is sending requests to it, so the timings "
+            "are not of this engine alone. Calibrate an idle engine.")
+    if counted < sent:
+        raise CalibrationError(
+            f"the engine counted {counted:,.0f} prompt tokens during the timing, and this "
+            f"command sent {sent:,}. Some requests were answered by an engine whose /metrics "
+            "this command does not read: more than one engine answers at this address, as "
+            "behind a load balancer. Calibrate one engine, reached directly.")
     f = fit(prefill, decode, output_tokens=decode_tokens)
     if not f["prefill_per_token_s"] and not f["prefill_attn_s"]:
         raise CalibrationError(
             "the time to first token did not grow with the number of new prompt tokens, so no "
             "prefill cost can be fitted. Either the prompt lengths are too close together for a "
             "difference to show on this engine (give a wider --prefill-lengths), or the engine "
-            "found the prompts in its cache.")
+            "found the prompts in its cache, or a request was far slower than the others.")
+    if f["prefill_fit"]["r2"] < PREFILL_FIT_FLOOR:
+        raise CalibrationError(
+            "the time to first token does not follow the number of new prompt tokens: the fit "
+            f"explains {f['prefill_fit']['r2']:.0%} of it, and a prefill cost fitted from that "
+            "is not the engine's. One request that was far slower than the others does this, "
+            "and so does other work on the GPU. Run the command again on an engine at rest.")
     replicates = fit_replicates(prefill, decode, output_tokens=decode_tokens)
     cells = [r for r in decode if r["valid"]]
     log(f"decode   {f['decode_base_s'] * 1e3:.1f} ms + {f['decode_per_seq_s'] * 1e3:.2f} ms × "
@@ -876,8 +1061,9 @@ def calibrate(engine: Engine, *, model: str | None = None, gpu: str | None = Non
         # the check means other requests, and they were there during the timing too.
         raise CalibrationError(
             f"the engine counted {counted:,.0f} prompt tokens during the check, and this command "
-            f"sent {sent:,}. Something else is sending requests to it, so neither the check nor "
-            "the timings before it are of this engine alone. Calibrate an idle engine.")
+            f"sent {sent:,}. Something else is sending requests to it, or its /metrics is not "
+            "its own count of this moment, so neither the check nor the timings before it can "
+            "be relied on. Calibrate an idle engine, reached directly.")
     # On a sequential workload that fits in the cache the model should be exact, so one request
     # whose cached tokens differ means a rule differs on this engine, even when the total error
     # is small (a wrong block size moves it by only a few percent). An engine that does not

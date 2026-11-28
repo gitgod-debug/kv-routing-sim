@@ -50,7 +50,8 @@ class Recommendation:
 
 def recommend(
     points: list[Point], *, baseline_policy: str = "round-robin", slo: str = "p95 TTFT SLO",
-    gpus_per_instance: int = 1,
+    gpus_per_instance: int = 1, by_fleet: bool = False,
+    limits_ms: tuple[float, float | None] | None = None,
 ) -> Recommendation:
     """Pick the cheapest configuration that meets the SLO, else the one with the lowest p95 TTFT.
 
@@ -61,10 +62,19 @@ def recommend(
             the same to run. The pick is then the fewest instances, and on them the fewest
             replicas: the rupee gap between such configurations only counts how many requests
             each kept within the SLO, and must not decide between 5 replicas and 7.
+        by_fleet: Pick by the size of the fleet with one GPU in an instance too: the fewest
+            replicas that meet the SLO. `kvsim replay` asks for this, because the rupees per
+            1,000 requests that met the SLO can be lower on 41 replicas than on 39 by a tenth of
+            a percent, when both meet it and the larger fleet only keeps a few more requests
+            within it. The bill of 41 is 5% higher. Without it the pick is by those rupees, as
+            the stored sweeps of this repository were made.
+        limits_ms: The first-token limit and the per-token limit (or None). When no
+            configuration meets the SLO, the one shown is then the one closest to both limits,
+            not the one with the lowest first-token time.
     """
     front = frontier(points)
     calibrated = all(p.calibrated for p in points) and bool(points)
-    whole = gpus_per_instance > 1
+    whole = by_fleet or gpus_per_instance > 1
 
     def instances(p: Point) -> int:
         return -(-p.n_replicas // gpus_per_instance)
@@ -86,7 +96,8 @@ def recommend(
     elif feasible and whole:
         chosen = min(feasible, key=lambda p: (instances(p), p.n_replicas, p.inr_per_1k,
                                               p.p95_ttft_ms))
-        reason = f"fewest instances meeting the {slo}, and the fewest replicas on them"
+        reason = (f"fewest instances meeting the {slo}, and the fewest replicas on them"
+                  if gpus_per_instance > 1 else f"fewest replicas meeting the {slo}")
         ties = tuple(sorted({p.policy for p in feasible
                              if instances(p) == instances(chosen) and p.policy != chosen.policy}))
     elif feasible:
@@ -94,8 +105,23 @@ def recommend(
         reason = f"cheapest configuration meeting the {slo}"
         ties = tuple(sorted({p.policy for p in feasible
                              if p.n_replicas == chosen.n_replicas and p.policy != chosen.policy}))
+    elif limits_ms is not None:
+        # An SLO was given and nothing met it: say so rather than relax the constraint. With
+        # two limits, the lowest first-token time can be a fleet far beyond the other limit.
+        def beyond(p: Point) -> float:
+            """How far the worse of the two times is from its limit, as a ratio."""
+            ratios = [p.p95_ttft_ms / limits_ms[0]]
+            if limits_ms[1] is not None and p.p95_tpot_ms == p.p95_tpot_ms:  # not NaN
+                ratios.append(p.p95_tpot_ms / limits_ms[1])
+            return max(ratios)
+
+        chosen = min(points, key=lambda p: (beyond(p), p.n_replicas, p.p95_ttft_ms))
+        reason = (
+            f"NO configuration met the {slo} — showing the one closest to it. "
+            "Either the SLO is too tight for this workload or the fleet needs more replicas "
+            "than were swept."
+        )
     else:
-        # An SLO was given and nothing met it: say so rather than relax the constraint.
         chosen = min(points, key=lambda p: (p.p95_ttft_ms, p.n_replicas))
         reason = (
             f"NO configuration met the {slo} — showing the lowest-p95 option. "

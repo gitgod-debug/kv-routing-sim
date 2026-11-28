@@ -793,10 +793,127 @@ def test_a_token_count_beside_text_sets_the_length_and_keeps_the_shared_prefix(t
     # Every full block of the prompt has a hash, and a repeat has the same ones.
     assert len(counted[0].block_hashes) == 2 * stand_in // 16
     assert counted[0].block_hashes == counted[1].block_hashes == counted[2].block_hashes
-    assert stats.as_dict()["prompt_text"] == {
+    text = stats.as_dict()["prompt_text"]
+    assert text.pop("characters") > 0 and text.pop("characters_outside_ascii") == 0
+    assert text == {
         "requests": 3, "requests_with_a_token_count": 3, "tokens_per_stand_in_token": 2.0,
         "typical_count_per_stand_in_token": 2.0, "requests_with_a_count_far_from_it": 0,
-        "log_prompt_tokens": 6 * stand_in, "stand_in_tokens": 3 * stand_in}
+        "log_prompt_tokens": 6 * stand_in, "stand_in_tokens": 3 * stand_in,
+        "prompt_tokens_read": 6 * stand_in, "count_per_stand_in_low": 2.0,
+        "count_per_stand_in_high": 2.0}
+
+
+def test_a_log_with_two_kinds_of_text_keeps_the_logs_own_total(tmp_path):
+    """Two thirds of the prompts are words at one token a stand-in, one third are ids at two.
+    The factor was the median ratio, 1, so the dense third was read at half its length and the
+    whole log at four fifths of its tokens, without a word. The factor is now the sum of the
+    counts over the sum of the stand-ins, so the lengths add up to the log's own total."""
+    def stand_ins(text):
+        (one,) = adapters.get("openai-log").read(_jsonl(
+            tmp_path, [_chat("x", 0, text)], "one.jsonl"))
+        return one.prompt_tokens
+
+    words = [" ".join(f"word{(i * 7 + k) % 91}" for k in range(300)) for i in range(20)]
+    dense = [" ".join(f"{(i * 13 + k) % 97:04x}" for k in range(300)) for i in range(10)]
+    rows = [_chat(f"w{i}", i, t, count=stand_ins(t)) for i, t in enumerate(words)]
+    rows += [_chat(f"d{i}", 100 + i, t, count=2 * stand_ins(t)) for i, t in enumerate(dense)]
+    stats = TraceStats()
+    read = list(adapters.get("openai-log").read(_jsonl(tmp_path, rows, "mixed.jsonl"),
+                                                 stats=stats))
+    text = stats.as_dict()["prompt_text"]
+    said = sum(row["usage"]["prompt_tokens"] for row in rows)
+    assert text["typical_count_per_stand_in_token"] == 1.0       # the median is the words' ratio
+    assert text["tokens_per_stand_in_token"] == pytest.approx(said / text["stand_in_tokens"],
+                                                               abs=1e-4)
+    assert text["tokens_per_stand_in_token"] > 1.2
+    assert text["log_prompt_tokens"] == said
+    assert sum(r.prompt_tokens for r in read) == pytest.approx(said, rel=0.005)
+    assert text["prompt_tokens_read"] == sum(r.prompt_tokens for r in read)
+    assert (text["count_per_stand_in_low"], text["count_per_stand_in_high"]) == (1.0, 2.0)
+    assert text["requests_with_a_count_far_from_it"] == 0
+    # A count that is far off does not move the factor: one prompt with ten times its tokens.
+    rows.append(_chat("far", 200, words[0], count=10 * stand_ins(words[0])))
+    again = TraceStats()
+    list(adapters.get("openai-log").read(_jsonl(tmp_path, rows, "far.jsonl"), stats=again))
+    assert again.as_dict()["prompt_text"]["tokens_per_stand_in_token"] == pytest.approx(
+        text["tokens_per_stand_in_token"], abs=0.02)
+    assert again.as_dict()["prompt_text"]["requests_with_a_count_far_from_it"] == 1
+
+
+def test_a_log_that_names_several_models_keeps_their_prompts_apart(tmp_path):
+    """An engine keeps the prompts of two adapters apart. Here they shared every block."""
+    ids = list(range(1000, 1200))
+    def log(models, name):
+        return _jsonl(tmp_path, [
+            {"request_id": f"r{i}", "timestamp": i, "prompt_token_ids": ids,
+             "num_generated_tokens": 4, **({"model": m} if m else {})}
+            for i, m in enumerate(models)], name)
+
+    one, stats = TraceStats(), TraceStats()
+    same = list(adapters.get("vllm-jsonl").read(log(["a", "a", "a"], "same.jsonl"), stats=one))
+    assert same[0].block_hashes == same[1].block_hashes == same[2].block_hashes
+    assert "models_kept_apart" not in one.assumed
+    # One model, or none, is read as it always was.
+    bare = list(adapters.get("vllm-jsonl").read(log([None, None, None], "bare.jsonl")))
+    assert bare[0].block_hashes == same[0].block_hashes
+    apart = list(adapters.get("vllm-jsonl").read(log(["a", "b", "a"], "apart.jsonl"),
+                                                 stats=stats))
+    assert apart[0].block_hashes == apart[2].block_hashes
+    assert not set(apart[0].block_hashes) & set(apart[1].block_hashes)
+    assert stats.assumed["models_kept_apart"] == 2
+    # The chat format reads the model of the request's body too.
+    chat = TraceStats()
+    rows = [{**_chat(f"q{i}", i, WORDS), "model": None, "body": {"model": m}}
+            for i, m in enumerate(["a", "b"])]
+    list(adapters.get("openai-log").read(_jsonl(tmp_path, rows, "chat.jsonl"), stats=chat))
+    assert chat.assumed["models_kept_apart"] == 2
+
+
+def test_requests_that_differ_after_their_last_full_block_are_not_repeats(tmp_path):
+    """160 shared tokens and 12 of their own: ten full blocks, all the same. The block hashes
+    said "the same request", and 250 of 300 different requests were reported as repeats."""
+    shared = list(range(160))
+    rows = [{"timestamp": i // 6, "prompt_token_ids": [*shared, *range(1000 + 12 * i,
+                                                                      1012 + 12 * i)],
+             "num_generated_tokens": 4} for i in range(30)]
+    stats = TraceStats()
+    read = list(adapters.get("vllm-jsonl").read(_jsonl(tmp_path, rows), stats=stats))
+    assert len({r.block_hashes for r in read}) == 1
+    assert stats.content_facts == {"same_as_an_earlier_request": 0,
+                                   "at_a_shared_arrival_time": 30}
+    # A request that is there twice is still found.
+    again = TraceStats()
+    list(adapters.get("vllm-jsonl").read(_jsonl(tmp_path, rows + rows[:5], "twice.jsonl"),
+                                         stats=again))
+    assert again.content_facts == {"same_as_an_earlier_request": 5,
+                                   "at_a_shared_arrival_time": 30}
+
+
+def test_a_usage_block_and_a_finer_time_are_read(tmp_path):
+    """A vLLM-style line that keeps the engine's response has its counts under `usage`. And a
+    chat log with the engine's `created`, in whole seconds, beside a finer `timestamp`."""
+    stats = TraceStats()
+    (one,) = adapters.get("vllm-jsonl").read(_jsonl(tmp_path, [
+        {"timestamp": 0, "prompt_token_ids": list(range(40)), "max_tokens": 900,
+         "usage": {"prompt_tokens": 40, "completion_tokens": 7}}]), stats=stats)
+    assert one.output_tokens == 7 and "max_tokens_as_output_length" not in stats.assumed
+    assert stats.fields_read["the answer's length"] == ["usage.completion_tokens"]
+    chat = TraceStats()
+    rows = [{**_chat(f"q{i}", 1_700_000_000, WORDS), "timestamp": 1_700_000_000 + i / 4}
+            for i in range(3)]
+    read = list(adapters.get("openai-log").read(_jsonl(tmp_path, rows, "fine.jsonl"),
+                                                stats=chat))
+    assert [r.arrival_ts for r in read] == [0.0, 0.25, 0.5]
+    assert chat.fields_read["the time"] == ["timestamp"]
+
+
+def test_three_requests_a_day_apart_are_three_requests(tmp_path):
+    from kv_routing_sim.traces.adapters.base import stray_times
+
+    day = 86_400.0
+    assert stray_times([0.0, day + 5, 2 * day + 9]) == []
+    assert stray_times([0.0, 1.7e9, 1.7e9 + 1]) == [0]          # a zero beside two epoch times
+    assert stray_times([1.7e9, 1.7e9 + 1, 253_402_300_799.0]) == [2]   # the year 9999
 
 
 def test_one_factor_for_the_whole_log_so_that_a_longer_prompt_still_extends_a_shorter(tmp_path):

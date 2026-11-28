@@ -88,9 +88,11 @@ class CostProfile:
 def load_profile(path: str | Path) -> CostProfile:
     """Load a profile from a JSON file such as `configs/profiles/t4-qwen3-4b-vllm0.30.0.json`.
 
-    A missing or unknown field raises, so a mistyped key cannot fall back to a default,
-    and so does a value no engine could have: a block size or batch limit below 1, fewer than two
-    KV blocks, or a timing coefficient that is negative or not a finite number. Keys starting with
+    An unknown field raises, so a mistyped key cannot fall back to a default, and so does a
+    missing name, timing or cache size. A missing `block_size` or `max_num_seqs` is vLLM's
+    default, 16 and 256. A value no engine could have raises too: a block size or batch limit
+    below 1, fewer than two KV blocks, a timing coefficient that is negative or not a finite
+    number, or timings in which a prompt or an answer takes no time at all. Keys starting with
     `_` are provenance for the reader and are ignored.
     """
     return _profile_from_json(Path(path).read_text(encoding="utf-8-sig"), str(path))
@@ -180,6 +182,12 @@ def _profile_from_json(text: str, where: str) -> CostProfile:
                 or not math.isfinite(value) or not 0 <= value <= LONGEST_STEP_S):
             raise ValueError(f"{where}: {name} must be a number of seconds from 0 to "
                              f"{LONGEST_STEP_S:,.0f}, got {value!r}")
+    # With every coefficient of a stage at 0 that stage takes no time: every fleet then meets
+    # every target on one replica. A fit never gives this, and a file cut by hand can.
+    for stage, names in (("prefill", TIMING_FIELDS[:3]), ("decode", TIMING_FIELDS[3:])):
+        if not any(getattr(profile, name) for name in names):
+            raise ValueError(f"{where}: {', '.join(names)} are all 0, so {stage} would take no "
+                             "time. This is not a profile of an engine")
     # "false" in quotes is a string, and a string would count as true.
     if not isinstance(profile.calibrated, bool):
         raise TypeError(f"{where}: calibrated must be true or false, got {profile.calibrated!r}")

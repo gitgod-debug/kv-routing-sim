@@ -233,7 +233,7 @@ def test_replay_compares_cost_with_round_robin_only_between_fleets_that_meet_the
 
     assert main([*args, "--tpot-slo-ms", "0"]) == 0
     both_meet = capsys.readouterr().out
-    assert "cheapest configuration meeting the p95 TTFT SLO" in both_meet
+    assert "fewest replicas meeting the p95 TTFT SLO" in both_meet
     assert "vs round-robin:" in both_meet
 
 
@@ -608,9 +608,24 @@ def test_the_report_is_not_written_over_the_trace(tmp_path):
     trace = tmp_path / "t.jsonl"
     main(["generate", "--out", str(trace), "--sessions", "5", "--turns", "2"])
     before = trace.read_bytes()
-    with pytest.raises(SystemExit, match="--out is the trace file itself"):
+    with pytest.raises(SystemExit, match="is a file this command reads"):
         main(["replay", str(trace), "--out", str(trace)])
     assert trace.read_bytes() == before
+    # The same for the other files a command reads: a profile and a cost model given as files.
+    from kv_routing_sim import data
+
+    cost = tmp_path / "cost.yaml"
+    cost.write_bytes(data.cost_model().read_bytes())
+    profile = tmp_path / "profile.json"
+    profile.write_bytes(data.profiles()["t4-qwen3-4b-vllm0.30.0-ctx"].read_bytes())
+    for target, command in (
+            (cost, ["replay", str(trace), "--cost-model", str(cost)]),
+            (profile, ["replay", str(trace), "--profile", str(profile)]),
+            (profile, ["crossover", "--profile", str(profile)])):
+        kept = target.read_bytes()
+        with pytest.raises(SystemExit, match="is a file this command reads"):
+            main([*command, "--out", str(target)])
+        assert target.read_bytes() == kept
 
 
 def test_the_report_can_be_printed_where_the_output_is_not_utf8(tmp_path):

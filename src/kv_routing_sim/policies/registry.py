@@ -103,8 +103,8 @@ def split(label: str) -> tuple[str, dict[str, float]]:
     except ValueError:
         value = float("nan")
     if not (math.isfinite(value) and 0 < value <= 1e6):
-        raise ValueError(f"the load weight in {label!r} must be a number above 0, as in "
-                         f"{WEIGHTED}@16")
+        raise ValueError(f"the load weight in {label!r} must be a number above 0 and at most "
+                         f"1,000,000, as in {WEIGHTED}@16")
     return name, {"load_penalty": value}
 
 

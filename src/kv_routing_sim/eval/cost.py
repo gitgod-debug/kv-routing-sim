@@ -74,7 +74,7 @@ class CostModel:
             text = data.cost_model().read_text(encoding="utf-8")
         else:
             text = Path(path).read_text(encoding="utf-8")
-        raw = yaml.safe_load(text)
+        raw = yaml.load(text, Loader=_EachKeyOnce)  # a SafeLoader that refuses a key twice
         missing = _find_tbd(raw)
         if missing:
             raise UnfilledCostModel(
@@ -137,7 +137,8 @@ class CostModel:
             # 0 would be a limit nothing can meet. The option --tpot-slo-ms 0 means "no limit",
             # and in a file "no limit" is written by leaving the line out.
             raise ValueError(f"slo.tpot_p95_ms must be a number above 0, got {tpot}. For no "
-                             "per-token limit, leave it out")
+                             "per-token limit in `kvsim replay`, pass --tpot-slo-ms 0. Without "
+                             "this line the command uses its own limit")
         return model
 
     @property
@@ -171,6 +172,26 @@ def _present(section: dict[str, Any], key: str, where: str) -> Any:
     if section.get(key) is None:
         raise ValueError(f"{where} is missing")
     return section[key]
+
+
+class _EachKeyOnce(yaml.SafeLoader):
+    """The safe loader, with one more refusal: a key written twice in one mapping.
+
+    YAML keeps the last value and says nothing, so of two `ttft_p95_ms` lines the first would be
+    ignored. A cost model is a short file that people edit by hand.
+    """
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        seen: set[Any] = set()
+        for key_node, _ in node.value:
+            if not isinstance(key_node, yaml.ScalarNode):
+                continue
+            key = self.construct_object(key_node, deep=deep)
+            if key in seen:
+                raise yaml.constructor.ConstructorError(
+                    None, None, f"the key {key!r} is written twice", key_node.start_mark)
+            seen.add(key)
+        return super().construct_mapping(node, deep=deep)
 
 
 def _number(section: dict[str, Any], key: str, where: str) -> float:

@@ -292,7 +292,7 @@ def test_a_profile_file_must_say_calibrated_as_true_or_false(tmp_path, trace):
 @pytest.mark.parametrize(("change", "message"), [
     ("usd_to_inr: yes", "fx.usd_to_inr must be a number, got True"),
     ("tpot_p95_ms: 0", ("slo.tpot_p95_ms must be a number above 0, got 0.0. For no per-token "
-                        "limit, leave it out")),
+                        "limit in `kvsim replay`, pass --tpot-slo-ms 0")),
 ])
 def test_a_cost_model_value_that_is_not_what_it_seems_is_refused(tmp_path, trace, change, message):
     """YAML reads `yes` as true, and float(True) is 1.0: a rupee rate of 1. A per-token limit of
@@ -484,8 +484,10 @@ def test_text_prompts_and_a_count_beside_token_ids_are_said(tmp_path):
     (note,) = _notes(report, "Prompt text")
     assert note.warning
     assert "6 of 6 requests gave their prompt as text, not as token ids" in note.text
-    assert "The log's own token counts are typically 1.79 times the stand-ins, so each " \
-        "stand-in was counted as 1.79 tokens and the prompt lengths follow the log." in note.text
+    assert "The log's own token counts are 1.79 times the stand-ins, so each stand-in was " \
+        "counted as 1.79 tokens and the prompt lengths add up to the log's own total." \
+        in note.text
+    assert note.text.endswith(" With token ids the prompts are read exactly.")
     assert "A tokenizer does not explain" not in note.text
     assert report.trace["traffic"]["prompt_tokens"] == pytest.approx(9000, abs=6)
     # Every repeat of the prompt is found whole: five of six prompts are hits.
@@ -823,6 +825,13 @@ def test_with_several_gpus_in_an_instance_the_pick_is_the_fewest_instances(trace
     single = recommend(points)
     assert (single.chosen.policy, single.chosen.n_replicas) == ("least-loaded", 7)
     assert single.reason.startswith("cheapest configuration meeting the")
+    # `kvsim replay` asks for the smallest fleet with one GPU in an instance too. The rupees
+    # count only requests within the SLO, so a larger fleet can show fewer of them.
+    fleet = recommend(points, by_fleet=True)
+    assert (fleet.chosen.policy, fleet.chosen.n_replicas) == ("session-sticky", 5)
+    assert fleet.reason.startswith("fewest replicas meeting the")
+    assert fleet.tied_with == ()  # no other policy meets on 5
+    assert (fleet.baseline.policy, fleet.baseline.n_replicas) == ("round-robin", 6)
 
     report = replay(trace, _options(
         cost_model=_cost_file(tmp_path, gpus=4, price=4 * T4_PRICE_USD), replicas="1-6",

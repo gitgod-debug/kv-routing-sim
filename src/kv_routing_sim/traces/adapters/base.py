@@ -15,7 +15,13 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Protocol
 
-from ..hashing import DEFAULT_BLOCK_SIZE, approx_token_ids, chain_hashes, scaled_chain_hashes
+from ..hashing import (
+    DEFAULT_BLOCK_SIZE,
+    approx_token_ids,
+    chain_hashes,
+    model_salt,
+    scaled_chain_hashes,
+)
 from ..schema import LARGEST_SECONDS, NormalizedRequest, TraceStats
 
 # What converting one record's fields can raise. Each skips that record, never the whole file.
@@ -41,6 +47,10 @@ STRAY_SHARE = 20
 # number that can be worked with.
 TEXT_SCALE_TOLERANCE = 0.02
 TEXT_SCALE_RANGE = (1 / 1024, 1024.0)
+# A request's own ratio of count to stand-ins is far from the log's typical one beyond this
+# factor. Its count is then left out of the log's factor: a count that leaves out an image, or
+# one that went wrong, must not move every prompt.
+TEXT_RATIO_FAR = 2.0
 # No request has this many tokens. A larger count is 1e308 or a number of thirty digits, which a
 # log holds where a value went wrong, and it would print as hundreds of digits in a message.
 LARGEST_COUNT = 2**40
@@ -177,6 +187,15 @@ def stray_times(times: list[float]) -> list[int]:
         return []
     order = sorted(range(n), key=times.__getitem__)
     t = [times[k] for k in order]
+    if n == 3:
+        # The middle is one record and has no span. One record is stray when it is more than a
+        # day away and more than a hundred times as far as the other two are from each other.
+        # Three requests a day apart are three requests.
+        if t[1] - t[0] > max(STRAY_DAY_S, STRAY_GAP_FACTOR * (t[2] - t[1])):
+            return order[:1]
+        if t[2] - t[1] > max(STRAY_DAY_S, STRAY_GAP_FACTOR * (t[1] - t[0])):
+            return order[2:]
+        return []
     edge = max(1, n // STRAY_SHARE)
     middle = t[edge:n - edge]
     span = middle[-1] - middle[0]
@@ -193,8 +212,13 @@ def stray_times(times: list[float]) -> list[int]:
 
 def _read_rows(
     path: str | Path, mapper: RecordMapper, block_size: int, salt: int, text_scale: float,
+    by_model: bool = False,
 ) -> tuple[list[tuple], TraceStats]:
     """Read every usable record of the file once.
+
+    Args:
+        by_model: Hash each prompt with a salt of its model, so that the prompts of two models
+            share no block.
 
     Returns:
         The rows and what was skipped. A row is (timestamp, request id, whether the id is the
@@ -202,8 +226,8 @@ def _read_rows(
         say what the reader assumed for that record, so that they are counted only for the
         records that are kept: whether the prompt came as text, the token count the log gave
         for it and its stand-in tokens, whether `max_tokens` stood in for the answer's length,
-        whether a count disagreed with the token ids, and the names of the fields it was read
-        from.
+        whether a count disagreed with the token ids, the model it names, a fingerprint of the
+        whole prompt, and the names of the fields it was read from.
     """
     stats = TraceStats()
     rows = []
@@ -235,6 +259,10 @@ def _read_rows(
             # An empty list of ids beside a prompt's text is a missing list, not an empty prompt.
             from_text = token_ids is None or (token_ids == []
                                               and isinstance(fields.get("prompt_text"), str))
+            model = fields.get("model")
+            model = model.strip() if isinstance(model, str) and model.strip() else None
+            own_salt = model_salt(model, salt) if by_model and model else salt
+            characters = outside_ascii = 0
             if from_text:
                 text = fields.get("prompt_text")
                 if text is None:
@@ -248,6 +276,9 @@ def _read_rows(
                 except ValueError:  # text that cannot be encoded, such as half a surrogate pair
                     stats.skip("invalid_record")
                     continue
+                characters = len(text)
+                if not text.isascii():
+                    outside_ascii = characters - len(text.encode("ascii", "ignore"))
             # A missing output length is unknown, not 0 tokens. An explicit 0 stays 0. Where the
             # log has only the request's limit, the limit stands in, and that is counted.
             ot, from_limit = fields.get("output_tokens"), False
@@ -267,11 +298,11 @@ def _read_rows(
                 output_tokens = whole_number(ot)
                 if from_text:
                     hashes, prompt_tokens = scaled_chain_hashes(token_ids, text_scale, block_size,
-                                                                salt)
+                                                                own_salt)
                 else:
                     # The token ids are the prompt. A count beside them that says otherwise would
                     # add tokens no block holds, or name blocks the prompt does not reach.
-                    hashes = chain_hashes(token_ids, block_size, salt)
+                    hashes = chain_hashes(token_ids, block_size, own_salt)
                     prompt_tokens = len(token_ids)
                 given = fields.get("request_id")
                 automatic = given is None or given == ""
@@ -299,6 +330,11 @@ def _read_rows(
                      "stand_in": len(token_ids) if from_text else 0,
                      "differs": not from_text and given_count is not None
                      and counted != prompt_tokens,
+                     "model": model,
+                     # The whole prompt, also the tokens after its last full block. It is
+                     # compared within this run only.
+                     "content": hash((model, tuple(token_ids))),
+                     "characters": characters, "outside_ascii": outside_ascii,
                      "used": fields.get("used") or {}}
             rows.append((ts, request_id, automatic, hashes, prompt_tokens, output_tokens,
                          session_id, facts))
@@ -311,6 +347,34 @@ def _text_facts(rows: list[tuple]) -> tuple[list[dict], list[float]]:
     text = [row[7] for row in rows if row[7]["text"]]
     ratios = [f["counted"] / f["stand_in"] for f in text if f["counted"] and f["stand_in"]]
     return text, ratios
+
+
+def _near(ratio: float, typical: float) -> bool:
+    return typical / TEXT_RATIO_FAR <= ratio <= typical * TEXT_RATIO_FAR
+
+
+def text_scale(rows: list[tuple]) -> tuple[float, float]:
+    """How many real tokens one stand-in token is in this log, and the log's typical ratio.
+
+    The typical ratio is the median of each request's own count over its stand-ins. The factor
+    is the sum of the counts over the sum of the stand-ins, taken over the requests whose own
+    ratio is near the typical one. So the prompt lengths add up to the log's own total, also
+    when the log holds two kinds of text that a tokenizer cuts differently, and a count that is
+    far off (an image that is in the count and not in the text) does not move the factor.
+    """
+    text, ratios = _text_facts(rows)
+    if not ratios:
+        return 1.0, 1.0
+    typical = statistics.median(ratios)
+    near = [f for f in text if f["counted"] and f["stand_in"]
+            and _near(f["counted"] / f["stand_in"], typical)]
+    factor = sum(f["counted"] for f in near) / sum(f["stand_in"] for f in near)
+    return factor, typical
+
+
+def _percentile(values: list[float], share: float) -> float:
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, max(0, round(share * (len(ordered) - 1))))]
 
 
 def stream_jsonl(
@@ -329,8 +393,9 @@ def stream_jsonl(
 
     A prompt given as token ids is taken as it is. A prompt given as text is cut into stand-in
     tokens. When the log also has the engine's token counts for such prompts, the file is read a
-    second time, with each stand-in token counted as the log's typical ratio of a count to its
-    stand-in tokens. The median is used, so that one wrong count does not move every prompt.
+    second time, with each stand-in token counted as that many real tokens that the prompt
+    lengths add up to the log's own total (see `text_scale`). A log that names more than one
+    model is read a second time too, with the prompts of each model hashed apart.
 
     Raises:
         ValueError: the timestamps are too large to be seconds. Read as seconds, a log in
@@ -338,12 +403,15 @@ def stream_jsonl(
     """
     stats = stats if stats is not None else TraceStats()
     rows, found = _read_rows(path, mapper, block_size, salt, 1.0)
-    _, ratios = _text_facts(rows)
-    typical = statistics.median(ratios) if ratios else 1.0
+    factor, typical = text_scale(rows)
     scale = 1.0
-    if abs(typical - 1.0) > TEXT_SCALE_TOLERANCE:
-        scale = min(max(typical, TEXT_SCALE_RANGE[0]), TEXT_SCALE_RANGE[1])
-        rows, found = _read_rows(path, mapper, block_size, salt, scale)
+    if abs(factor - 1.0) > TEXT_SCALE_TOLERANCE:
+        scale = min(max(factor, TEXT_SCALE_RANGE[0]), TEXT_SCALE_RANGE[1])
+    # A log that names more than one model: their prompts share no cached block in an engine.
+    models = {row[7]["model"] for row in rows if row[7]["model"]}
+    by_model = len(models) > 1
+    if scale != 1.0 or by_model:
+        rows, found = _read_rows(path, mapper, block_size, salt, scale, by_model)
 
     if rows:
         stray = set(stray_times([row[0] for row in rows]))
@@ -373,18 +441,27 @@ def stream_jsonl(
         n = sum(1 for row in rows if row[7][key])
         if n:
             stats.assumed[kind] = stats.assumed.get(kind, 0) + n
+    if by_model:
+        stats.assumed["models_kept_apart"] = len({row[7]["model"] for row in rows
+                                                  if row[7]["model"]})
     text, ratios = _text_facts(rows)
     if text:
-        counted = [f for f in text if f["counted"] is not None]
+        counted = [row for row in rows if row[7]["text"] and row[7]["counted"] is not None]
         stats.prompt_text = {
             "requests": len(text),
             "requests_with_a_token_count": len(counted),
             "tokens_per_stand_in_token": round(scale, 4),
             "typical_count_per_stand_in_token": round(typical, 4),
-            "requests_with_a_count_far_from_it": sum(not scale / 2 <= r <= scale * 2
-                                                     for r in ratios),
-            "log_prompt_tokens": sum(f["counted"] for f in counted),
-            "stand_in_tokens": sum(f["stand_in"] for f in counted),
+            "requests_with_a_count_far_from_it": sum(not _near(r, typical) for r in ratios),
+            "log_prompt_tokens": sum(row[7]["counted"] for row in counted),
+            "stand_in_tokens": sum(row[7]["stand_in"] for row in counted),
+            # What the prompts of those requests add up to as they were read, and how far the
+            # requests' own ratios lie apart: the 5th and the 95th of a hundred.
+            "prompt_tokens_read": sum(row[4] for row in counted),
+            "count_per_stand_in_low": round(_percentile(ratios, 0.05), 4) if ratios else None,
+            "count_per_stand_in_high": round(_percentile(ratios, 0.95), 4) if ratios else None,
+            "characters": sum(f["characters"] for f in text),
+            "characters_outside_ascii": sum(f["outside_ascii"] for f in text),
         }
     names: dict[str, dict[str, int]] = {}
     for row in rows:
@@ -397,6 +474,22 @@ def stream_jsonl(
     # Elapsed time from the earliest request: absolute epochs differ between logs and are not
     # comparable. The sort is stable, so equal times keep the file's order.
     rows.sort(key=lambda row: row[0])
+    # Repeats are found by the whole prompt. Two prompts that differ only after their last full
+    # block have the same block hashes, and they are not the same request.
+    seen: set[tuple] = set()
+    at_time: dict[float, int] = {}
+    repeated = 0
+    for row in rows:
+        same = (row[0], row[6], row[7]["content"], row[5])
+        if same in seen:
+            repeated += 1
+        else:
+            at_time[row[0]] = at_time.get(row[0], 0) + 1
+        seen.add(same)
+    stats.content_facts = {
+        "same_as_an_earlier_request": repeated,
+        "at_a_shared_arrival_time": sum(n for n in at_time.values() if n > 1),
+    }
     taken: dict[str, int] = {}
     for ts, request_id, automatic, hashes, prompt_tokens, output_tokens, session_id, _ in rows:
         stats.requests += 1

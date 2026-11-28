@@ -29,7 +29,7 @@ from .eval.edge import edge_check
 from .eval.recommend import recommend
 from .eval.spread import replica_spread
 from .eval.sweep import RunCallback, sweep
-from .profiles import longest_prompt_measured
+from .profiles import assumed_by_calibration, longest_prompt_measured
 from .sim.cost_model import (
     UNCALIBRATED_DEFAULT,
     CostProfile,
@@ -307,13 +307,15 @@ def limit_ms(value: float) -> str:
 
 def describe_slo(
     cost: CostModel | None, *, ttft_from_options: bool = False, tpot_from_options: bool = False,
-    replaced_tpot_slo_ms: float | None = None,
+    replaced_tpot_slo_ms: float | None = None, seeds: int = 1,
 ) -> str | None:
     """State the SLO that "meets SLO" was decided on, or None when there is no cost model.
 
     Args:
         replaced_tpot_slo_ms: The cost model's own per-token limit, when an option replaced it or
             turned it off.
+        seeds: Seeds in the run. With more than one, a row of the table is a mean, and it can
+            be within both limits and still not meet the SLO. The sentence says why.
     """
     if cost is None:
         return None
@@ -337,6 +339,9 @@ def describe_slo(
     elif tpot_from_options:
         sentence += (" The per-token limit is this command's (`--tpot-slo-ms`; 0 sizes on the "
                      "first token alone); the cost model sets none.")
+    if seeds > 1:
+        sentence += (f" Each row is the mean over the {seeds} seeds, and it meets the SLO only "
+                     "when every seed does.")
     return sentence
 
 
@@ -401,7 +406,7 @@ def read_trace(
     if not trace:
         raise ConfigError(_nothing_usable(path, trace_format, stats))
     info = stats.as_dict()
-    info["traffic"] = traffic_summary(trace)
+    info["traffic"] = traffic_summary(trace, stats.content_facts)
     if trace_format in SESSIONS_INFERRED:
         info["traffic"]["sessions_inferred"] = True
     if stats.fields_read:
@@ -449,11 +454,18 @@ def a_or_an(name: str) -> str:
     return f"{'an' if name[:1].lower() in 'aeiou' else 'a'} {name}"
 
 
-def traffic_summary(trace: list[NormalizedRequest]) -> dict[str, Any]:
+def traffic_summary(trace: list[NormalizedRequest],
+                    content_facts: dict[str, int] | None = None) -> dict[str, Any]:
     """What was read, in the terms a user can check against the log: sessions, span and tokens.
 
     A unit error in the timestamps, one stray time, a field that is not a session id, or a log
     that holds its requests twice each show here before they show in the answer.
+
+    Args:
+        content_facts: The repeats and shared times that the reader counted on the whole
+            prompts. A request keeps only the hashes of its full blocks, so two prompts that
+            differ after their last full block look the same here. Without the reader's counts
+            the requests are compared as they are.
     """
     sizes: dict[str, int] = {}
     seen: set[tuple] = set()
@@ -469,6 +481,10 @@ def traffic_summary(trace: list[NormalizedRequest]) -> dict[str, Any]:
             at_time[r.arrival_ts] = at_time.get(r.arrival_ts, 0) + 1
         seen.add(same)
     times = [r.arrival_ts for r in trace]
+    shared = sum(n for n in at_time.values() if n > 1)
+    if content_facts is not None:
+        repeated = content_facts["same_as_an_earlier_request"]
+        shared = content_facts["at_a_shared_arrival_time"]
     return {
         "sessions": len(sizes),
         "requests_without_session_id": sum(r.session_id is None for r in trace),
@@ -476,7 +492,7 @@ def traffic_summary(trace: list[NormalizedRequest]) -> dict[str, Any]:
         "same_as_an_earlier_request": repeated,
         # A clock in whole seconds puts several requests on one time. They are replayed as one
         # burst, in the file's order. A request held twice in the log is not counted here.
-        "at_a_shared_arrival_time": sum(n for n in at_time.values() if n > 1),
+        "at_a_shared_arrival_time": shared,
         "times_in_whole_seconds": all(float(t).is_integer() for t in times),
         "duration_s": round(max(times) - min(times), 3),
         "prompt_tokens": sum(r.prompt_tokens for r in trace),
@@ -590,8 +606,11 @@ def replay(
         on_run=_stage(progress, "sweep", len(names) * len(replica_counts) * len(seeds)),
         policy_kwargs=policy_kwargs,
     )
+    # The fewest replicas that meet the SLO, not the lowest rupees per 1,000 requests: see
+    # `recommend`. The stored sweeps call it without `by_fleet` and keep their picks.
     rec = recommend(points, **({"slo": cost.slo_label,
-                                "gpus_per_instance": cost.gpus_per_instance}
+                                "gpus_per_instance": cost.gpus_per_instance, "by_fleet": True,
+                                "limits_ms": (cost.ttft_p95_slo_ms, cost.tpot_p95_slo_ms)}
                                if cost is not None else {}))
 
     spread, spread_note = None, None
@@ -621,6 +640,9 @@ def replay(
                           policy_kwargs=policy_kwargs)
 
     recommendation, provenance = rec.as_dict(), profile.provenance()
+    assumed = assumed_by_calibration(options.profile)
+    if assumed:
+        provenance["assumed"] = assumed
     if not profile.calibrated and measured_on_an_engine(profile):
         # One warning in both places: a measured profile that failed its check is not a guess.
         recommendation["WARNING"] = provenance["WARNING"] = NOT_CALIBRATED_WARNING
@@ -637,7 +659,7 @@ def replay(
         recommendation=recommendation,
         slo=describe_slo(cost, ttft_from_options=ttft_from_options,
                          tpot_from_options=tpot_from_options,
-                         replaced_tpot_slo_ms=replaced_tpot),
+                         replaced_tpot_slo_ms=replaced_tpot, seeds=len(seeds)),
         replica_spread=spread,
         replica_spread_note=spread_note,
         edge=edge,

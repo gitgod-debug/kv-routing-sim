@@ -127,6 +127,26 @@ def longest_prompt_measured(spec: str | Path) -> int | None:
     return max(seen, default=0) or _as_shipped(raw)
 
 
+def assumed_by_calibration(spec: str | Path | None) -> list[str]:
+    """The fields of a profile that `kvsim calibrate` could not read from the engine.
+
+    vLLM serves its batch limit only in development mode, so a profile usually holds 256 for
+    `max_num_seqs` because the command assumed it. The profile's `_source.engine.assumed` says
+    so, and a replay repeats it next to its answer. Anything else gives an empty list.
+    """
+    if spec is None or not Path(spec).is_file():
+        return []
+    try:
+        raw = json.loads(Path(spec).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return []
+    source = raw.get("_source") if isinstance(raw, dict) else None
+    engine = source.get("engine") if isinstance(source, dict) else None
+    assumed = engine.get("assumed") if isinstance(engine, dict) else None
+    return [name for name in assumed if isinstance(name, str)] \
+        if isinstance(assumed, list) else []
+
+
 def _as_shipped(raw: Any) -> int | None:
     """The index's value for a profile whose content is exactly a shipped profile's, or None."""
     shipped = data.profiles()

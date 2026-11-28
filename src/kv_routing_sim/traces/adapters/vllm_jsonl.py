@@ -54,6 +54,12 @@ def _map(obj: dict[str, Any], index: int) -> dict[str, Any]:
     _, count = _first(obj, _PTOK)
     out_name, out = _first(obj, _OTOK)
     limit_name, limit = _first(obj, _LIMIT)
+    # A log line that keeps the engine's whole response has the counts in its `usage` block.
+    usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
+    if out is None and usage.get("completion_tokens") is not None:
+        out_name, out = "usage.completion_tokens", usage["completion_tokens"]
+    if count is None:
+        count = usage.get("prompt_tokens")
     used = {"the time": time_name, "the prompt": ids_name if ids is not None else text_name,
             "the answer's length": out_name or limit_name, "the session": sid_name}
     return {
@@ -65,6 +71,7 @@ def _map(obj: dict[str, Any], index: int) -> dict[str, Any]:
         "prompt_tokens": count,
         "output_tokens": out,
         "output_limit": limit,
+        "model": obj.get("model"),
         "used": {part: name for part, name in used.items() if name},
     }
 

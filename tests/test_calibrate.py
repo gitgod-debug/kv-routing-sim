@@ -57,10 +57,18 @@ def _serve(env: dict[str, str]):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
-    server = ThreadingHTTPServer(("127.0.0.1", 0), dryrun._handler(engine, False, 4000))
-    server.daemon_threads = True
+    server = _Server(("127.0.0.1", 0), dryrun._handler(engine, False, 4000))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
+
+
+class _Server(ThreadingHTTPServer):
+    """The mock's HTTP server. The queue for new connections is 5 by default: of 8 or 16 requests
+    that connect at once some are dropped and come back a second later, after the others have
+    finished, and the cell is then not 8 at once."""
+
+    request_queue_size = 128
+    daemon_threads = True
 
 
 @pytest.fixture(scope="module")
@@ -553,9 +561,11 @@ class _Scripted(_Canned):
         super().__init__(_answers(PREFIX + CAPACITY))
         self.gap_s, self.buffered, self.foreign, self.details = gap_s, buffered, foreign, details
         self.clock, self.queries, self.hits, self.seen = 0.0, 0, 0, set()
+        self.cell_start, self.lock = None, threading.Lock()
 
     def request(self, method, path, body=None, timeout=30.0):
         if path.split("?")[0] == "/metrics":
+            self.cell_start = None  # the counters are read between two cells
             return 200, (f'vllm:prefix_cache_queries_total{{engine="0"}} '
                          f'{float(self.queries)}\n'
                          f'vllm:prefix_cache_hits_total{{engine="0"}} {float(self.hits)}\n'
@@ -563,22 +573,31 @@ class _Scripted(_Canned):
         return super().request(method, path, body, timeout)
 
     def stream(self, model, ids, max_tokens):
-        self.prompt_tokens_sent += len(ids)
         from kv_routing_sim.traces.hashing import chain_hashes
 
-        blocks = chain_hashes(ids, 16)
-        cached = 0
-        for block in blocks[:(len(ids) - 1) // 16]:
-            if block not in self.seen:
-                break
-            cached += 16
-        self.seen.update(blocks)
-        self.queries += len(ids) + self.foreign
-        self.hits += cached
-        start = self.clock
-        first = start + 0.002 + 2e-5 * (len(ids) - cached)
-        chunks = [first if self.buffered else first + k * self.gap_s for k in range(max_tokens)]
-        self.clock = chunks[-1] + 1.0
+        with self.lock:
+            self.prompt_tokens_sent += len(ids)
+            blocks = chain_hashes(ids, 16)
+            cached = 0
+            for block in blocks[:(len(ids) - 1) // 16]:
+                if block not in self.seen:
+                    break
+                cached += 16
+            self.seen.update(blocks)
+            self.queries += len(ids) + self.foreign
+            self.hits += cached
+            # The requests of one decode cell come from threads of their own and run together:
+            # they start at one time. A request from the main thread runs alone.
+            if threading.current_thread() is threading.main_thread():
+                start = self.clock
+            else:
+                if self.cell_start is None:
+                    self.cell_start = self.clock
+                start = self.cell_start
+            first = start + 0.002 + 2e-5 * (len(ids) - cached)
+            chunks = [first if self.buffered else first + k * self.gap_s
+                      for k in range(max_tokens)]
+            self.clock = max(self.clock, chunks[-1] + 1.0)
         usage = {"prompt_tokens": len(ids), "completion_tokens": max_tokens}
         if self.details:
             usage["prompt_tokens_details"] = {"cached_tokens": cached}
@@ -597,8 +616,9 @@ def test_a_scripted_engine_that_behaves_is_calibrated():
 def test_a_stream_passed_on_in_one_piece_is_refused():
     """A proxy that buffers hands over all tokens at once. The decode step was fitted as a few
     microseconds, and the profile was written as calibrated."""
-    with pytest.raises(CalibrationError, match="the tokens of each answer arrived together.*"
-                                               "a proxy that buffers"):
+    with pytest.raises(CalibrationError, match="did not arrive one by one: less than a "
+                                               "hundredth of a request's time.*a proxy that "
+                                               "buffers"):
         calibrate(_Scripted(buffered=True), **SMALL, **QUIET)
 
 
@@ -840,3 +860,236 @@ def test_ctrl_c_ends_a_calibration_at_once_while_requests_wait(tmp_path):
     assert took < 10
     assert err.strip().splitlines()[-1] == "stopped. No profile was written."
     assert not out.exists()
+
+
+# What a second review of the candidate found: profiles marked calibrated with wrong timings.
+
+
+class _Bursts(_Scripted):
+    """A proxy that passes the stream on a buffer at a time: `per_burst` tokens at one instant."""
+
+    def __init__(self, per_burst, **kwargs):
+        super().__init__(**kwargs)
+        self.per_burst = per_burst
+
+    def stream(self, model, ids, max_tokens):
+        rec = super().stream(model, ids, max_tokens)
+        chunks = rec["t_chunks"]
+        # Every token is held until the last one of its burst has been generated.
+        rec["t_chunks"] = [chunks[min(len(chunks) - 1, (k // self.per_burst + 1)
+                                      * self.per_burst - 1)] for k in range(len(chunks))]
+        rec["t_first"], rec["t_last"] = rec["t_chunks"][0], rec["t_chunks"][-1]
+        return rec
+
+
+@pytest.mark.parametrize("per_burst", [2, 4, 16])
+def test_a_stream_passed_on_a_buffer_at_a_time_is_refused(per_burst):
+    """The step was fitted from the last token and the ninth. With a buffer of 16 tokens that is
+    one burst or none, and the profile had a decode step of a fifth of the truth, calibrated."""
+    with pytest.raises(CalibrationError, match="came in the same instant as the token before"):
+        calibrate(_Bursts(per_burst), **SMALL, **QUIET)
+
+
+def test_tokens_closer_together_than_an_engine_makes_them_are_refused():
+    """A whole answer handed over at once by a fast engine: the request is short, so more than
+    a hundredth of it lies between the first token and the last, and the first rule passed."""
+    with pytest.raises(CalibrationError, match="microseconds apart, which is faster than an "
+                                               "engine generates them"):
+        calibrate(_Scripted(gap_s=5e-5), **SMALL, **QUIET)
+
+
+class _BatchOf(_Scripted):
+    """An engine that runs `limit` requests at once. The others of a cell wait for these."""
+
+    def __init__(self, limit, **kwargs):
+        super().__init__(**kwargs)
+        self.limit, self.in_cell = limit, 0
+
+    def request(self, method, path, body=None, timeout=30.0):
+        if path.split("?")[0] == "/metrics":
+            self.in_cell = 0
+        return super().request(method, path, body, timeout)
+
+    def stream(self, model, ids, max_tokens):
+        rec = super().stream(model, ids, max_tokens)
+        with self.lock:
+            if threading.current_thread() is not threading.main_thread():
+                self.in_cell += 1
+                waits = (self.in_cell - 1) // self.limit   # groups that run before this one
+                shift = waits * (rec["t_last"] - rec["t_send"] + 0.001)
+                rec = {**rec, "t_first": rec["t_first"] + shift, "t_last": rec["t_last"] + shift,
+                       "t_chunks": [t + shift for t in rec["t_chunks"]]}
+        return rec
+
+
+def test_a_cell_whose_requests_did_not_run_together_is_refused():
+    """vLLM does not serve its batch limit outside development mode, so the command assumed 256.
+    An engine that takes 4 at once timed "8 at once" as 4, and the fit was written calibrated."""
+    with pytest.raises(CalibrationError) as caught:
+        calibrate(_BatchOf(4), **SMALL, **QUIET)
+    message = str(caught.value)
+    assert "decode cell (8 at once, 32 prompt tokens): only 4 of the 8 requests ran together" \
+        in message
+    assert "Pass --max-num-seqs with the engine's own value" in message
+    # With the limit given, the cells stay within it and the run is calibrated.
+    _, ok = calibrate(_BatchOf(4), max_num_seqs=4, **SMALL, **QUIET)
+    assert ok
+
+
+class _OtherTrafficThenQuiet(_Scripted):
+    """Other requests reach the engine during the timing and stop before the check."""
+
+    def __init__(self, stop_after, **kwargs):
+        super().__init__(**kwargs)
+        self.stop_after, self.calls = stop_after, 0
+
+    def stream(self, model, ids, max_tokens):
+        with self.lock:
+            self.calls += 1
+            if self.calls <= self.stop_after:
+                self.queries += 100
+        return super().stream(model, ids, max_tokens)
+
+
+def test_other_traffic_during_the_timing_is_refused_though_the_check_is_clean():
+    with pytest.raises(CalibrationError, match="prompt tokens during the timing, and this "
+                                               "command sent .* Something else is sending"):
+        calibrate(_OtherTrafficThenQuiet(20), **SMALL, **QUIET)
+
+
+class _HalfElsewhere(_Scripted):
+    """Two engines behind one address: every second request of a cell goes to the other one,
+    and this one's counters never see it."""
+
+    def stream(self, model, ids, max_tokens):
+        rec = super().stream(model, ids, max_tokens)
+        with self.lock:
+            if threading.current_thread() is not threading.main_thread():
+                self.flip = not getattr(self, "flip", False)
+                if self.flip:
+                    self.queries -= len(ids)
+        return rec
+
+
+def test_requests_answered_by_another_engine_are_refused():
+    with pytest.raises(CalibrationError, match="more than one engine answers at this address"):
+        calibrate(_HalfElsewhere(), **SMALL, **QUIET)
+
+
+class _OneSlowRequest(_Scripted):
+    """One prefill request takes seconds longer than its tokens explain."""
+
+    def __init__(self, which, extra_s, **kwargs):
+        super().__init__(**kwargs)
+        self.which, self.extra_s, self.count = which, extra_s, 0
+
+    def stream(self, model, ids, max_tokens):
+        rec = super().stream(model, ids, max_tokens)
+        if max_tokens == 1:
+            self.count += 1
+            if self.count == self.which:
+                rec = {**rec, "t_first": rec["t_first"] + self.extra_s,
+                       "t_last": rec["t_last"] + self.extra_s,
+                       "t_chunks": [t + self.extra_s for t in rec["t_chunks"]]}
+        return rec
+
+
+def test_a_prefill_fit_that_one_slow_request_spoiled_is_refused():
+    """The profile said "prefill 0.000 ms per new token, R² 0.00" and was calibrated."""
+    with pytest.raises(CalibrationError, match="does not follow the number of new prompt "
+                                               "tokens|did not grow with the number"):
+        calibrate(_OneSlowRequest(5, 0.5), **SMALL, **QUIET)
+
+
+def test_a_redirect_is_refused_with_its_target_and_the_key_stays_here():
+    """urllib follows a redirect, turns the POST into a GET and sends the Authorization header
+    to the new address."""
+    from http.server import BaseHTTPRequestHandler
+
+    seen = []
+
+    class Redirects(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            seen.append(self.headers.get("Authorization"))
+            self.send_response(301)
+            self.send_header("Location", "http://127.0.0.1:9/elsewhere")
+            self.end_headers()
+
+    server = _Server(("127.0.0.1", 0), Redirects)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        engine = Engine(f"http://127.0.0.1:{server.server_address[1]}", api_key="secret")
+        with pytest.raises(CalibrationError, match="answers with a redirect \\(HTTP 301\\) to "
+                                                   "http://127.0.0.1:9/elsewhere"):
+            probe(engine)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert seen == ["Bearer secret"]  # one request, to the address that was given
+
+
+def test_the_timeout_is_for_the_whole_request_not_for_its_silence():
+    """A gateway that sends a keep-alive comment every moment kept a stalled stream open for
+    ever: the timeout only counted the time without any byte."""
+    import time
+    from http.server import BaseHTTPRequestHandler
+
+    class KeepAlives(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            try:
+                for _ in range(200):
+                    self.wfile.write(b": keep-alive\n\n")
+                    self.wfile.flush()
+                    time.sleep(0.05)
+            except OSError:
+                pass
+
+    server = _Server(("127.0.0.1", 0), KeepAlives)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        engine = Engine(f"http://127.0.0.1:{server.server_address[1]}", timeout_s=0.5)
+        began = time.monotonic()
+        rec = engine.stream("m", [1, 2, 3], 4)
+        took = time.monotonic() - began
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert rec["error"].startswith("no answer within 0.5 s (--timeout)")
+    assert took < 3
+
+
+def test_a_key_that_the_engine_refuses_is_not_called_missing():
+    answers = {**_answers(PREFIX + CAPACITY), ("GET", "/v1/models"): (401, "{}")}
+    with pytest.raises(CalibrationError, match="the engine wants an API key"):
+        probe(_Canned(answers))
+    engine = _Canned(answers)
+    engine.api_key = "wrong"
+    with pytest.raises(CalibrationError, match="the engine did not take the API key"):
+        probe(engine)
+
+
+def test_a_proxy_from_the_environment_is_said(monkeypatch):
+    from kv_routing_sim.calib.calibrate import proxy_from_environment
+
+    for name in ("http_proxy", "HTTP_PROXY", "no_proxy", "NO_PROXY", "https_proxy",
+                 "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    assert proxy_from_environment("http://engine.test:8000") is None
+    monkeypatch.setenv("http_proxy", "http://user:pass@proxy.test:3128")
+    assert proxy_from_environment("http://engine.test:8000") == "proxy.test:3128"
+    monkeypatch.setenv("no_proxy", "engine.test")
+    assert proxy_from_environment("http://engine.test:8000") is None
+    monkeypatch.delenv("no_proxy")
+    answers = _answers(PREFIX + CAPACITY)
+    assert any("requests go through the proxy proxy.test:3128" in note
+               for note in probe(_Canned(answers)).notes)

@@ -48,6 +48,15 @@ def chain_hashes(
     return tuple(out)
 
 
+def model_salt(model: str, salt: int = 0) -> int:
+    """A salt for the prompts of one model, so that two models do not share cached blocks.
+
+    vLLM keeps the prompts of different LoRA adapters apart, and separate models have separate
+    engines. A log that names several models is read with one salt for each.
+    """
+    return salt ^ _h64(model.encode("utf-8", "backslashreplace"))
+
+
 LONGEST_WORD = 16
 """A run of characters without a space that is longer than this is cut into pieces."""
 

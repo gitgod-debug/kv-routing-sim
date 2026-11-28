@@ -103,12 +103,18 @@ def recommendation_notes(report: dict[str, Any]) -> list[Note]:
     baseline = rec.get("baseline") or {}
     if (rec.get("inr_delta_pct_vs_baseline") is not None and chosen.get("meets_slo")
             and baseline.get("meets_slo") and baseline.get("policy") != chosen["policy"]):
-        delta = rec["replica_delta_vs_baseline"]
-        notes.append(Note(f"vs round-robin: {rec['inr_delta_pct_vs_baseline']:+.1f}% cost, "
-                          f"{delta:+d} {'replica' if abs(delta) == 1 else 'replicas'}"))
+        # Against a baseline on the same fleet the tie sentence has said it: the same bill.
+        if baseline.get("policy") not in (rec.get("tied_with") or ()):
+            delta = rec["replica_delta_vs_baseline"]
+            notes.append(Note(
+                f"vs round-robin: {rec['inr_delta_pct_vs_baseline']:+.1f}% cost, "
+                f"{delta:+d} {'replica' if abs(delta) == 1 else 'replicas'}"))
     elif chosen.get("meets_slo") and baseline.get("meets_slo") is False:
         notes.append(Note("round-robin met the SLO on none of the replica counts swept, so there "
                           "is no cost to compare with."))
+    cheaper = _cheaper_on_a_larger_fleet(report, chosen, gpus)
+    if cheaper:
+        notes.append(cheaper)
     spread = report.get("replica_spread") or {}
     firmness = (spread.get("replicas") or {}).get(chosen["policy"])
     if firmness:
@@ -116,6 +122,9 @@ def recommendation_notes(report: dict[str, Any]) -> list[Note]:
     edge = report.get("edge")
     if edge:
         notes.append(Note(_edge_line(edge), warning=edge["verdict"] in ("knee", "edge")))
+    short = _target_long_for_the_log(report)
+    if short:
+        notes.append(short)
     prompts = report.get("prompt_range")
     if prompts and prompts["requests_longer"]:
         share = 100 * prompts["requests_longer"] / prompts["requests"]
@@ -133,10 +142,69 @@ def recommendation_notes(report: dict[str, Any]) -> list[Note]:
             f"no time per token to hold against the {limit:,.10g} ms limit. The fleet is sized "
             "on the first token alone.", warning=True))
     notes += _trace_warnings(report)
+    profile = report.get("profile") or {}
+    if "max_num_seqs" in (profile.get("assumed") or ()):
+        notes.append(Note(
+            f"Profile: its limit on requests in one batch ({profile.get('max_num_seqs'):,}) was "
+            "not read from the engine. `kvsim calibrate` assumed it, because vLLM does not "
+            "serve that value. If the engine's limit is lower, a replica here takes more "
+            "requests at once than the real one.", warning=True))
     if rec.get("WARNING"):
         # A profile that is a guess, or that failed its check: the last word, in every output.
         notes.append(Note(rec["WARNING"], warning=True))
     return notes
+
+
+def _cheaper_on_a_larger_fleet(report: dict[str, Any], chosen: dict[str, Any],
+                               gpus: int) -> Note | None:
+    """Say when a larger fleet shows fewer rupees per 1,000 requests than the pick.
+
+    The rupees count only the requests that met the SLO. Of two fleets that both meet it, the
+    larger one keeps a few more requests within it, and on fleets of ten replicas or more that
+    can outweigh its price. The pick is the smaller fleet, and the table would seem to say
+    otherwise without this sentence.
+    """
+    mine = chosen.get("inr_per_1k_requests")
+    if not chosen.get("meets_slo") or mine is None:
+        return None
+
+    def fleet(point: dict[str, Any]) -> int:
+        return -(-point["n_replicas"] // gpus)
+
+    lower = [p for p in report.get("points") or []
+             if p.get("meets_slo") and p.get("inr_per_1k_requests") is not None
+             and p["inr_per_1k_requests"] < mine and fleet(p) > fleet(chosen)]
+    if not lower:
+        return None
+    best = min(lower, key=lambda p: (p["inr_per_1k_requests"], p["n_replicas"]))
+    return Note(
+        f"Rupees: {best['policy']} on {_n(best['n_replicas'], 'replica')} shows fewer rupees "
+        f"per 1,000 requests ({best['inr_per_1k_requests']:.3f} against {mine:.3f}), because "
+        "it keeps more requests within the SLO. It is the larger fleet, so its bill for the "
+        "same hours is higher. The pick is the smallest fleet that meets the SLO.")
+
+
+TARGET_SHARE_OF_LOG = 0.1
+"""The report says so when the first-token target is longer than this share of the log's span.
+
+A fleet that serves fewer requests than arrive builds a queue, and the wait grows with the length
+of the log. With a wait allowed of a tenth of the log, a fleet about a tenth too small can pass.
+"""
+
+
+def _target_long_for_the_log(report: dict[str, Any]) -> Note | None:
+    """Say when the log is too short to show that a fleet is too small for its traffic."""
+    limit = (report.get("targets") or {}).get("ttft_p95_ms")
+    traffic = (report.get("trace") or {}).get("traffic") or {}
+    span = traffic.get("duration_s")
+    if limit is None or span is None or limit / 1000 <= TARGET_SHARE_OF_LOG * span:
+        return None
+    return Note(
+        f"Latency target: the first-token target ({_span(limit / 1000)}) is long against the "
+        f"log ({_span(span)}). A fleet that serves fewer requests than arrive builds a queue, "
+        "and on a log this short the queue stays under such a target. So a fleet that is too "
+        "small for this traffic can meet the SLO here. Use a longer log, or a shorter target.",
+        warning=True)
 
 
 def _read_notes(report: dict[str, Any]) -> list[Note]:
@@ -177,6 +245,12 @@ def _trace_warnings(report: dict[str, Any]) -> list[Note]:
             "not from the file.", warning=True))
     if traffic:
         notes += _session_notes(traffic, read)
+    session_field = ((trace.get("fields_read") or {}).get("the session") or [None])[0]
+    if session_field in ("user", "user_id") and traffic.get("sessions"):
+        notes.append(Note(
+            f"Sessions: the session id was read from `{session_field}`. That field names a "
+            "user, and one user can hold several conversations. `session-sticky` here keeps a "
+            "user's requests on one replica, not a conversation's.", warning=True))
     if skipped:
         reasons = ", ".join(f"{n:,} {reason}" for reason, n
                             in sorted((trace.get("skip_reasons") or {}).items()))
@@ -204,11 +278,24 @@ def _trace_warnings(report: dict[str, Any]) -> list[Note]:
             f"Repeated requests: {_n(same, 'request')} {'is' if same == 1 else 'are'} the same "
             "as an earlier one in time, session, prompt and answer length. If the log holds the "
             "same requests twice, the load simulated is too high.", warning=True))
-    elif renamed:
+    if renamed > same:
+        # A repeated request repeats its id too. Ids beyond those are on requests that differ.
+        other = renamed - same
         notes.append(Note(
-            f"Request ids: {renamed:,} requests had an id that an earlier request already had, "
-            "and were renamed. If the log holds the same requests twice, the load simulated is "
-            "too high.", warning=True))
+            f"Request ids: {_n(other, 'request')} had an id that an earlier, different request "
+            f"already had, and {'was' if other == 1 else 'were'} renamed."
+            if same else
+            f"Request ids: {_n(renamed, 'request')} had an id that an earlier request already "
+            f"had, and {'was' if renamed == 1 else 'were'} renamed. If the log holds the same "
+            "requests twice, the load simulated is too high.", warning=True))
+    models = assumed.get("models_kept_apart")
+    if models:
+        notes.append(Note(
+            f"Models: the log names {models:,} models. Their prompts were kept apart in the "
+            "cache, as an engine keeps the prompts of different adapters apart: what one model "
+            "has cached is new to another. If these are separate models and not adapters of "
+            "one, each has a fleet of its own, and this answer mixes them. Split the log by "
+            "model.", warning=True))
     shared = traffic.get("at_a_shared_arrival_time") or 0
     # An AgentX file's arrival times are the reader's own, and the sentence above says so.
     if shared >= max(2, SHARED_TIME_SHARE * read) and "concurrency" not in scaling:
@@ -226,8 +313,16 @@ def _trace_warnings(report: dict[str, Any]) -> list[Note]:
     differ = assumed.get("prompt_count_differs_from_token_ids")
     if differ:
         notes.append(Note(
-            f"Prompt lengths: {differ:,} requests give a prompt-token count that is not the "
-            "number of their token ids. The token ids were used.", warning=True))
+            f"Prompt lengths: {_n(differ, 'request')} {'gives' if differ == 1 else 'give'} a "
+            "prompt-token count that is not the number of "
+            f"{'its' if differ == 1 else 'their'} token ids. The token ids were used.",
+            warning=True))
+    if (traffic.get("largest_session") or 0) > 1:
+        notes.append(Note(
+            "Answers: the cache model keeps prompts. A real engine also keeps the answer it "
+            "generated, so a follow-up that holds that answer finds more in the cache there. "
+            "For conversations the hit rates here are on the low side, most of all for a policy "
+            "that keeps a session on one replica."))
     return notes
 
 
@@ -241,7 +336,11 @@ def _span(seconds: float) -> str:
     for limit, unit, name in ((120, 1, "s"), (7200, 60, "minutes"), (172_800, 3600, "hours"),
                               (2 * 31_557_600, 86_400, "days")):
         if seconds < limit:
-            return f"{seconds / unit:.0f} s" if unit == 1 else f"{seconds / unit:,.1f} {name}"
+            if unit != 1:
+                return f"{seconds / unit:,.1f} {name}"
+            # Under ten seconds a whole number hides too much: 0.4 s is not "0 s".
+            return (f"{seconds * 1000:.0f} ms" if seconds < 1 else f"{seconds:.1f} s"
+                    if seconds < 10 else f"{seconds:.0f} s")
     years = seconds / 31_557_600
     return f"{years:,.1f} years" if years < 1e6 else f"{years:.1e} years"
 
@@ -307,6 +406,14 @@ def _session_notes(traffic: dict[str, Any], read: int) -> list[Note]:
     return []
 
 
+TEXT_KINDS_APART = 1.5
+"""A log holds several kinds of text when the requests' own ratios lie this far apart."""
+TEXT_TOTAL_OFF = 0.05
+"""The report says so when the prompts as read miss the log's own total by more than this."""
+OTHER_SCRIPT_SHARE = 0.2
+"""Text is taken to be in a script without spaces from this share of non-ASCII characters."""
+
+
 def _prompt_text_line(text: dict[str, Any], read: int) -> str:
     """Say that prompts came as text, and what the log's own token counts did to their lengths."""
     line = (f"Prompt text: {text['requests']:,} of {read:,} requests gave their prompt as text, "
@@ -314,19 +421,47 @@ def _prompt_text_line(text: dict[str, Any], read: int) -> str:
             "so block boundaries differ from the engine's and the hit rates are approximate.")
     scale = text.get("tokens_per_stand_in_token", 1)
     typical = text.get("typical_count_per_stand_in_token", scale)
-    if text.get("requests_with_a_token_count"):
+    characters = text.get("characters") or 0
+    other_script = (characters > 0 and (text.get("characters_outside_ascii") or 0)
+                    >= OTHER_SCRIPT_SHARE * characters)
+    counted = text.get("requests_with_a_token_count") or 0
+    if counted:
         if scale != 1:
-            line += (" The log's own token counts are typically "
-                     f"{typical:.2f} times the stand-ins, so each stand-in was counted as "
-                     f"{scale:.2f} tokens and the prompt lengths follow the log.")
+            line += (f" The log's own token counts are {scale:.2f} times the stand-ins, so each "
+                     f"stand-in was counted as {scale:.2f} tokens and the prompt lengths add up "
+                     "to the log's own total.")
+        low, high = text.get("count_per_stand_in_low"), text.get("count_per_stand_in_high")
+        if low and high and high / low > TEXT_KINDS_APART:
+            line += (f" The counts of single requests lie between {low:.2f} and {high:.2f} "
+                     "times their stand-ins, so the log holds kinds of text that a tokenizer "
+                     "cuts differently. One factor fits them in total only: a single prompt is "
+                     f"up to {100 * (scale / low - 1):.0f}% too long or "
+                     f"{100 * (1 - scale / high):.0f}% too short here.")
         far = text.get("requests_with_a_count_far_from_it") or 0
         if far:
-            line += (f" {_n(far, 'request')} {'has' if far == 1 else 'have'} a count far from "
-                     "that ratio, and got the length that the text gives.")
+            line += (f" {_n(far, 'request')} {'has' if far == 1 else 'have'} a count that is "
+                     "more than twice or less than half of what the others give for such a "
+                     "text, and got the length that the text gives.")
+        got, said = text.get("prompt_tokens_read"), text.get("log_prompt_tokens")
+        if got and said and abs(got - said) > TEXT_TOTAL_OFF * said:
+            line += (f" As read, the prompts with a count add up to {got:,} tokens, and the "
+                     f"log's counts to {said:,}: the load simulated is "
+                     f"{100 * abs(got - said) / said:.0f}% too "
+                     f"{'low' if got < said else 'high'}.")
         if not 0.5 <= typical <= 2:
-            line += (" A tokenizer does not explain a difference that large: check that the log "
+            line += (" Text in a script without spaces, such as Chinese, has far more tokens "
+                     "than one for four characters, which explains a ratio like this."
+                     if other_script and typical > 2 else
+                     " A tokenizer does not explain a difference that large: check that the log "
                      "holds the whole prompt. Images are in the count and not in the text.")
-    return line + " A log with token ids is exact."
+    if other_script and counted < text["requests"]:
+        share = 100 * text["characters_outside_ascii"] / characters
+        line += (f" {share:.0f}% of the text's characters are outside ASCII. Four characters "
+                 "to a token is a rule for English. A script without spaces, such as Chinese, "
+                 "has far more tokens, so the prompts without a token count are too short here "
+                 "and the load simulated is too low. The engine's token counts "
+                 "(`usage.prompt_tokens`) or token ids correct this.")
+    return line + " With token ids the prompts are read exactly."
 
 
 def _recommendation_section(report: dict[str, Any]) -> list[str]:
@@ -375,7 +510,21 @@ def _configurations_section(report: dict[str, Any]) -> list[str]:
         lines += [report["slo"], ""]
     if report.get("cost"):
         lines += [report["cost"], ""]
+    named = _profile_line(report.get("profile") or {})
+    if named:
+        lines += [named, ""]
     return lines
+
+
+def _profile_line(profile: dict[str, Any]) -> str | None:
+    """Name the timing profile under the table: every number above depends on it."""
+    if not profile.get("name"):
+        return None
+    setup = ", ".join(str(profile[key]) for key in ("gpu", "model") if profile.get(key))
+    if profile.get("engine_version"):
+        setup += f"{', ' if setup else ''}vLLM {profile['engine_version']}"
+    state = "calibrated" if profile.get("calibrated") else "not calibrated"
+    return f"Profile: `{profile['name']}`{f' ({setup})' if setup else ''}, {state}."
 
 
 def _spread_section(report: dict[str, Any]) -> list[str]:

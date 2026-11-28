@@ -94,6 +94,17 @@ def average_points(pts: list[Point]) -> Point:
     )
 
 
+def longest_request(sharing: float, block_size: int) -> tuple[int, int]:
+    """The longest prompt of the crossover traffic at one sharing ratio, alone and with its answer.
+
+    One session is enough: every session has prompts of the same lengths.
+    """
+    one, _ = AgenticWorkload(n_sessions=1, prefix_sharing_ratio=sharing, block_size=block_size,
+                             seed=0).generate()
+    return (max(r.prompt_tokens for r in one),
+            max(r.prompt_tokens + r.output_tokens for r in one))
+
+
 def crossover_sweep(
     *,
     policies: Sequence[str],
@@ -118,10 +129,7 @@ def crossover_sweep(
     """
     usable = (profile.kv_cache_blocks - 1) * profile.block_size
     for ratio in sharing_ratios:
-        # One session is enough: every session has prompts of the same lengths.
-        one, _ = AgenticWorkload(n_sessions=1, prefix_sharing_ratio=ratio,
-                                 block_size=profile.block_size, seed=0).generate()
-        longest = max(r.prompt_tokens + r.output_tokens for r in one)
+        longest = longest_request(ratio, profile.block_size)[1]
         if longest > usable:
             raise ValueError(f"at a sharing of {ratio:g} the longest request has {longest:,} "
                              f"tokens with its answer, and one replica of this profile holds "
@@ -137,14 +145,16 @@ def crossover_sweep(
                 block_size=profile.block_size,
             ).generate()
             cell: dict[str, float] = {}
-            for policy in policies:
+            for label in policies:
+                policy, own = split(label)  # radix-affinity-balanced@16 carries its weight
                 p95s = [
                     run(
-                        trace, policy=policy, n_replicas=n_replicas, seed=s, profile=profile
+                        trace, policy=policy, n_replicas=n_replicas, seed=s, profile=profile,
+                        policy_kwargs=own or None,
                     ).ttft_percentiles()["p95_ms"]
                     for s in seeds
                 ]
-                cell[policy] = sum(p95s) / len(p95s)
+                cell[label] = sum(p95s) / len(p95s)
             winner = min(cell, key=lambda k: cell[k])
             rows.append(
                 {

@@ -59,7 +59,9 @@ def _first_present(obj: dict[str, Any], keys: tuple[str, ...]) -> tuple[str | No
 
 
 def _map(obj: dict[str, Any], index: int) -> dict[str, Any]:
-    time_name, ts = _first_present(obj, ("created", "timestamp", "arrival_time"))
+    # `created` is the engine's own field and holds whole seconds. A time that the logger wrote
+    # beside it is finer, so it is read first.
+    time_name, ts = _first_present(obj, ("arrival_time", "timestamp", "created"))
     if ts is None:
         raise KeyError("no timestamp field")
 
@@ -109,6 +111,7 @@ def _map(obj: dict[str, Any], index: int) -> dict[str, Any]:
         "prompt_tokens": usage.get("prompt_tokens"),
         "output_tokens": out,
         "output_limit": limit,
+        "model": obj.get("model") if obj.get("model") is not None else body.get("model"),
         "used": {part: name for part, name in used.items() if name},
     }
 
