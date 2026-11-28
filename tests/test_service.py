@@ -390,8 +390,10 @@ def test_a_log_without_session_ids_says_so_next_to_the_answer(tmp_path):
     from kv_routing_sim.report import render_markdown
 
     alone = replay(path, _options(policies="session-sticky", **FAST))
+    markdown = render_markdown(alone.as_dict())
     assert "**session-sticky (here the same as least-loaded: the log has no session ids) on " \
-        in render_markdown(alone.as_dict())
+        in markdown
+    assert " replicas** — " in markdown or " 1 replica** — " in markdown
 
 
 def test_one_session_id_for_every_request_and_ids_on_only_some_are_said(tmp_path):
@@ -594,3 +596,14 @@ def test_replica_counts_are_run_once_each_and_in_rising_order():
     assert parse_replicas("4,2,2,+3") == [2, 3, 4]
     assert parse_replicas(" 1 - 3 ") == [1, 2, 3]
     assert parse_replicas("2,") == [2]
+
+
+def test_a_target_or_a_price_without_a_cost_model_is_refused(trace):
+    """Without a cost model no target is applied. An option for one was dropped without a word."""
+    for option in ({"ttft_slo_ms": 500}, {"tpot_slo_ms": 50}, {"tpot_slo_ms": 0},
+                   {"gpu_price_per_hour_usd": 2.5}):
+        with pytest.raises(ConfigError, match="needs a cost model to apply to. Add `--cost-model "
+                                              "default`"):
+            replay(trace, _options(cost_model=None, **option, **FAST))
+    bare = replay(trace, _options(cost_model=None, **FAST))
+    assert bare.slo is None and bare.targets is None

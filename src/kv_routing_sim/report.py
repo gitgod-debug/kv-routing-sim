@@ -257,7 +257,7 @@ def _recommendation_section(report: dict[str, Any]) -> list[str]:
     lines = [
         "## Recommendation",
         "",
-        f"**{name} on {chosen['n_replicas']} replica(s)** — {rec.get('reason', '')}",
+        f"**{name} on {_n(chosen['n_replicas'], 'replica')}** — {rec.get('reason', '')}",
         "",
     ]
     for note in recommendation_notes(report):

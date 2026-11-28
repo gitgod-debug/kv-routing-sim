@@ -266,6 +266,16 @@ def apply_overrides(
     if tpot_slo_ms is not None and not (math.isfinite(tpot_slo_ms) and tpot_slo_ms >= 0):
         raise ConfigError("the per-token limit must be 0 or a positive number of milliseconds")
     if cost is None:
+        given = [name for name, value in (("the first-token limit", ttft_slo_ms),
+                                          ("the per-token limit", tpot_slo_ms),
+                                          ("the GPU price", gpu_price_per_hour_usd))
+                 if value is not None]
+        if given:
+            # Without a cost model there is no target and no price to replace, and the setting
+            # would be dropped without a word.
+            raise ConfigError(f"{given[0]} needs a cost model to apply to. Add `--cost-model "
+                              "default`, or the path of your own. Without a cost model no target "
+                              "is applied and no cost is computed.")
         return None, False, False
     ttft_from_options = ttft_slo_ms is not None
     if ttft_from_options:

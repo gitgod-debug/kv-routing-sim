@@ -984,3 +984,13 @@ def test_what_the_reader_assumed_is_counted_for_the_records_it_keeps(tmp_path):
     assert [r.request_id for r in out] == ["a", "kept"]
     assert stats.assumed == {"max_tokens_as_output_length": 1}
     assert stats.skip_reasons == {"timestamp_far_before_the_rest": 1}
+
+
+def test_an_empty_list_of_ids_beside_text_is_read_as_text(tmp_path):
+    rows = [{"request_id": "a", "timestamp": 0, "prompt_token_ids": [], "prompt": WORDS,
+             "num_generated_tokens": 4},
+            {"request_id": "b", "timestamp": 1, "prompt": WORDS, "num_generated_tokens": 4}]
+    stats = TraceStats()
+    a, b = adapters.get("vllm-jsonl").read(_jsonl(tmp_path, rows), stats=stats)
+    assert a.block_hashes == b.block_hashes and a.prompt_tokens == b.prompt_tokens > 0
+    assert stats.prompt_text["requests"] == 2

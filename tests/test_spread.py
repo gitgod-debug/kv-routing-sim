@@ -92,7 +92,7 @@ def test_replay_shows_how_firm_its_recommendation_is(tmp_path, capsys):
 
     assert main([*args, "--profile", str(_with_repeats(tmp_path))]) == 0
     out = capsys.readouterr().out
-    assert "**session-sticky on 3 replica(s)**" in out
+    assert "**session-sticky on 3 replicas**" in out
     assert "How firm: 3 to 4 replicas across the calibration's 3 repeats" in out
     assert "| session-sticky | 3 | 3 · 4 · 3 |" in out and "| round-robin | 5 | 5 · 7 · 5 |" in out
     assert "a floor on the uncertainty, not a confidence interval" in out

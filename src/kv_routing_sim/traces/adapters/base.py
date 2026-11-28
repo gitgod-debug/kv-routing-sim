@@ -180,7 +180,9 @@ def _read_rows(
                 continue
 
             token_ids = fields.get("token_ids")
-            from_text = token_ids is None
+            # An empty list of ids beside a prompt's text is a missing list, not an empty prompt.
+            from_text = token_ids is None or (token_ids == []
+                                              and isinstance(fields.get("prompt_text"), str))
             if from_text:
                 text = fields.get("prompt_text")
                 if text is None:
