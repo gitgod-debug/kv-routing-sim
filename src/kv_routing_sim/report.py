@@ -17,6 +17,13 @@ SLO_MARKS = {True: "yes", False: "no", None: "—"}
 AGENTX_TOKEN_SCALE = inspect.signature(agentx.read).parameters["token_scale"].default
 """The AgentX reader's default token scale, read from the reader so that the two cannot differ."""
 
+SHARED_TIME_SHARE = 0.1
+"""The report says so when this share of the requests has an arrival time that another has too.
+
+A clock in whole seconds does this from about one request in ten seconds upward. A clock in
+milliseconds needs about a hundred requests a second.
+"""
+
 
 def to_json(payload: Any, *, indent: int | None = None) -> str:
     """Serialize as strict JSON: a NaN or an infinity is written as null.
@@ -202,6 +209,17 @@ def _trace_warnings(report: dict[str, Any]) -> list[Note]:
             f"Request ids: {renamed:,} requests had an id that an earlier request already had, "
             "and were renamed. If the log holds the same requests twice, the load simulated is "
             "too high.", warning=True))
+    shared = traffic.get("at_a_shared_arrival_time") or 0
+    # An AgentX file's arrival times are the reader's own, and the sentence above says so.
+    if shared >= max(2, SHARED_TIME_SHARE * read) and "concurrency" not in scaling:
+        clock = " (the log's times are whole seconds)" \
+            if traffic.get("times_in_whole_seconds") else ""
+        notes.append(Note(
+            f"Arrival times: {shared:,} of {read:,} requests have the same arrival time as "
+            f"another request{clock}. Requests with one time are replayed at the same instant, "
+            "in the file's order. The real requests were spread out, so the waiting simulated "
+            "can be longer than it was, and hit rates depend on the file's order. A log with "
+            "finer times gives a better answer.", warning=True))
     text = trace.get("prompt_text")
     if text:
         notes.append(Note(_prompt_text_line(text, read), warning=True))

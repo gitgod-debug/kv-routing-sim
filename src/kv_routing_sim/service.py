@@ -457,12 +457,16 @@ def traffic_summary(trace: list[NormalizedRequest]) -> dict[str, Any]:
     """
     sizes: dict[str, int] = {}
     seen: set[tuple] = set()
+    at_time: dict[float, int] = {}
     repeated = 0
     for r in trace:
         if r.session_id is not None:
             sizes[r.session_id] = sizes.get(r.session_id, 0) + 1
         same = (r.arrival_ts, r.session_id, r.block_hashes, r.prompt_tokens, r.output_tokens)
-        repeated += same in seen
+        if same in seen:
+            repeated += 1
+        else:
+            at_time[r.arrival_ts] = at_time.get(r.arrival_ts, 0) + 1
         seen.add(same)
     times = [r.arrival_ts for r in trace]
     return {
@@ -470,6 +474,10 @@ def traffic_summary(trace: list[NormalizedRequest]) -> dict[str, Any]:
         "requests_without_session_id": sum(r.session_id is None for r in trace),
         "largest_session": max(sizes.values(), default=0),
         "same_as_an_earlier_request": repeated,
+        # A clock in whole seconds puts several requests on one time. They are replayed as one
+        # burst, in the file's order. A request held twice in the log is not counted here.
+        "at_a_shared_arrival_time": sum(n for n in at_time.values() if n > 1),
+        "times_in_whole_seconds": all(float(t).is_integer() for t in times),
         "duration_s": round(max(times) - min(times), 3),
         "prompt_tokens": sum(r.prompt_tokens for r in trace),
         "output_tokens": sum(r.output_tokens for r in trace),

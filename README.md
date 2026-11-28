@@ -248,6 +248,9 @@ install, and what they found is fixed here too.
 - It warns when a log has no session ids, when every request has the same one, and when every
   request has one of its own. In each case `session-sticky` has nothing to keep together. It
   warns when the same requests are in the log twice, with or without request ids.
+- It warns when a tenth of the requests or more have the same arrival time as another request.
+  A log with times in whole seconds does this. Such requests are replayed at the same instant,
+  in the file's order, so the waiting can be longer than it was.
 - A few records whose time is far from all the others are skipped and counted: a zero, the zero
   time of another clock, the year 9999. One such record stretched a trace over decades.
 - Token ids written as `12.0` under `prompt` were read as text. A token count that disagreed
@@ -702,8 +705,10 @@ the prompt, `completion_tokens` for the answer's length, `conversation_id` for t
 report's second line names the fields it read. `text` and `token_ids` are never read as the
 prompt, because in the engine's own responses they hold the answer.
 
-The lines can be in any order, and requests with the same time are replayed in the file's
-order. The report starts from what it read: how many requests and sessions, over what time span,
+The lines can be in any order. Requests with the same time are replayed at the same instant,
+in the file's order. A log with times in whole seconds has many of them, and the report then
+says so, because a finer clock gives a better answer.
+The report starts from what it read: how many requests and sessions, over what time span,
 with how many tokens. Check that line first. If the time span is not your log's, the timestamps
 are not in seconds. A few records whose time is far from all the others, such as a zero among
 epoch times, are skipped and counted. The report counts every line it could not use, by reason,

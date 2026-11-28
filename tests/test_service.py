@@ -360,6 +360,7 @@ def test_the_report_says_what_traffic_it_read(tmp_path, trace):
     assert report.trace["traffic"] == {
         "sessions": 20, "requests_without_session_id": 0, "largest_session": 3,
         "same_as_an_earlier_request": 0,
+        "at_a_shared_arrival_time": 0, "times_in_whole_seconds": False,
         "duration_s": report.trace["traffic"]["duration_s"],
         "prompt_tokens": report.trace["traffic"]["prompt_tokens"], "output_tokens": 60 * 120}
     (line,) = _notes(report, "Traffic read")
@@ -438,6 +439,38 @@ def test_a_log_held_twice_is_said_next_to_the_answer(tmp_path):
     report = replay(_log(tmp_path, rows + other, "ids.jsonl"), _options(**FAST))
     assert "12 requests had an id that an earlier request already had" in _notes(
         report, "Request ids")[0].text
+
+
+def test_a_clock_in_whole_seconds_is_said_next_to_the_answer(tmp_path):
+    """Requests on one time are replayed as one burst, in the file's order. With a clock in whole
+    seconds that is most of a busy log, and the file's order then decides the hit rates."""
+    rows = [_row(i, ts=i // 4) for i in range(24)]          # four requests on every second
+    report = replay(_log(tmp_path, rows), _options(**FAST))
+    assert report.trace["traffic"]["at_a_shared_arrival_time"] == 24
+    assert report.trace["traffic"]["times_in_whole_seconds"] is True
+    (note,) = _notes(report, "Arrival times")
+    assert note.warning and note.text.startswith(
+        "Arrival times: 24 of 24 requests have the same arrival time as another request (the "
+        "log's times are whole seconds). Requests with one time are replayed at the same "
+        "instant, in the file's order.")
+    assert "A log with finer times gives a better answer." in note.text
+    # Times that are not whole seconds: the same sentence, without the guess at the clock.
+    halves = [_row(i, ts=(i // 4) / 2) for i in range(24)]
+    report = replay(_log(tmp_path, halves, "halves.jsonl"), _options(**FAST))
+    assert "another request. Requests with one time" in _notes(report, "Arrival times")[0].text
+    # One pair in a log of 24 is under a tenth, and a log on a clock that separates its requests
+    # has none: nothing is said.
+    pair = [_row(i, ts=0 if i == 1 else i) for i in range(24)]
+    report = replay(_log(tmp_path, pair, "pair.jsonl"), _options(**FAST))
+    assert report.trace["traffic"]["at_a_shared_arrival_time"] == 2
+    assert not _notes(report, "Arrival times")
+    report = replay(_log(tmp_path, [_row(i) for i in range(24)], "apart.jsonl"), _options(**FAST))
+    assert not _notes(report, "Arrival times")
+    # A log held twice is one fact, and it has its own sentence.
+    apart = [_row(i) for i in range(12)]
+    report = replay(_log(tmp_path, apart + apart, "twice.jsonl"), _options(**FAST))
+    assert report.trace["traffic"]["at_a_shared_arrival_time"] == 0
+    assert _notes(report, "Repeated requests") and not _notes(report, "Arrival times")
 
 
 def test_text_prompts_and_a_count_beside_token_ids_are_said(tmp_path):
