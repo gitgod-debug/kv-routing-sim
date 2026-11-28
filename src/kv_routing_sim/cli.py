@@ -266,8 +266,10 @@ def cmd_crossover(args: argparse.Namespace) -> int:
         why = ("The fleet is far over its capacity there, so the winner is only the policy that "
                "queues least. Use lower --rates or more --replicas.")
         if beyond:
-            why += (" With prompts longer than the profile was timed on, one prompt alone can "
-                    "take that long: see the first warning.")
+            why = ("Either one prompt alone takes that long, because it is longer than the "
+                   "profile was timed on (the first warning), or the fleet is far over its "
+                   "capacity there and the winner is only the policy that queues least. Use a "
+                   "smaller --sharing, lower --rates or more --replicas.")
         print(f"Warning: in {over} of {len(rows)} cells even the best policy has a p95 time to "
               f"first token above {OVER_CAPACITY_MS / 1000:g} s. {why}", file=sys.stderr)
     payload: dict[str, Any] = {"profile": profile.provenance(), "crossover": rows}
@@ -684,7 +686,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="shared-prompt shares to try, each from 0 to below 1 "
                         "(default: %(default)s). The shared prompt grows with the share: at 0.9 "
                         "a prompt has about 8,000 tokens")
-    c.add_argument("--rates", default="0.5,1,2,4",
+    c.add_argument("--rates", default="0.25,0.5,1,2",
                    help="loads to try, in new conversations per second (default: %(default)s)")
     c.add_argument("--replicas", type=_whole, default=4,
                    help="the one fleet size every cell runs on (default: %(default)s)")

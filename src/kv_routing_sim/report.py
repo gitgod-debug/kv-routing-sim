@@ -436,7 +436,8 @@ def _prompt_text_line(text: dict[str, Any], read: int) -> str:
                      "times their stand-ins, so the log holds kinds of text that a tokenizer "
                      "cuts differently. One factor fits them in total only: a single prompt is "
                      f"up to {100 * (scale / low - 1):.0f}% too long or "
-                     f"{100 * (1 - scale / high):.0f}% too short here.")
+                     f"{100 * (1 - scale / high):.0f}% too short here. Each kind replayed as a "
+                     "log of its own gets its own factor.")
         far = text.get("requests_with_a_count_far_from_it") or 0
         if far:
             line += (f" {_n(far, 'request')} {'has' if far == 1 else 'have'} a count that is "

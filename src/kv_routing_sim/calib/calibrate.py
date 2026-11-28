@@ -620,6 +620,11 @@ def measure_decode(engine: Engine, info: EngineInfo, rng: random.Random, *,
                 together = _together(recs)
                 if together == b:
                     break
+                # A stream that was held back looks the same: each answer arrives at its end, so
+                # one "starts" after another has "ended". That is said as what it is.
+                held_back = stream_held_back([_stream_facts(recs, skip)])
+                if held_back:
+                    raise CalibrationError(_HELD_BACK.format(sign=held_back))
                 if attempt == 2:
                     raise CalibrationError(
                         f"decode cell ({b} at once, {L} prompt tokens): only {together} of the "
@@ -630,24 +635,29 @@ def measure_decode(engine: Engine, info: EngineInfo, rng: random.Random, *,
                         "that of a smaller batch. Pass --max-num-seqs with the engine's own "
                         "value, which keeps --decode-batches within it.")
             preemptions = _delta(before, settled_metrics(engine), "preemptions")
-            steps = sorted((r["t_chunks"][-1] - r["t_chunks"][skip])
-                           / (len(r["t_chunks"]) - 1 - skip) for r in recs)
-            # How much of a request's time lies between its first and its last token. A stream
-            # that something holds back and passes on in one piece has almost none there.
-            shares = sorted((r["t_chunks"][-1] - r["t_chunks"][0])
-                            / max(r["t_chunks"][-1] - r["t_send"], 1e-12) for r in recs)
             rows.append({
                 "rep": rep, "batch": b, "context": L,
-                "step_s": statistics.median(steps),
-                "requests_ok": len(steps), "preemptions": preemptions,
-                "token_time_share": round(statistics.median(shares), 6),
-                "coalesced_gap_share": round(statistics.median(
-                    _coalesced(r["t_chunks"], skip) for r in recs), 4),
+                **_stream_facts(recs, skip),
+                "requests_ok": len(recs), "preemptions": preemptions,
                 # A cell that preempted timed recomputation, not decode steps.
                 "valid": preemptions == 0,
             })
             pace.step()
     return rows
+
+
+def _stream_facts(recs: list[dict[str, Any]], skip: int) -> dict[str, float]:
+    """A cell's decode step, and the two figures that show a stream that was held back."""
+    steps = [(r["t_chunks"][-1] - r["t_chunks"][skip]) / (len(r["t_chunks"]) - 1 - skip)
+             for r in recs]
+    # How much of a request's time lies between its first and its last token. A stream that
+    # something holds back and passes on in one piece has almost none there.
+    shares = [(r["t_chunks"][-1] - r["t_chunks"][0])
+              / max(r["t_chunks"][-1] - r["t_send"], 1e-12) for r in recs]
+    return {"step_s": statistics.median(steps),
+            "token_time_share": round(statistics.median(shares), 6),
+            "coalesced_gap_share": round(statistics.median(
+                _coalesced(r["t_chunks"], skip) for r in recs), 4)}
 
 
 def fit(prefill: list[dict[str, float]], decode: list[dict[str, Any]], *,
@@ -840,6 +850,14 @@ STREAMED_SHARE = 0.01
 """A streamed answer spends more of its time than this between its first and its last token."""
 
 
+_HELD_BACK = (
+    "the tokens of the answers did not arrive one by one: {sign}. Something between this "
+    "machine and the engine holds the stream back and passes it on in pieces, as a proxy that "
+    "buffers does. The time between tokens cannot be measured through it. Run the command "
+    "where it reaches the engine directly."
+)
+
+
 def stream_held_back(decode: list[dict[str, Any]]) -> str | None:
     """Say how the decode cells show a stream that was held back, or None if they do not.
 
@@ -970,11 +988,7 @@ def calibrate(engine: Engine, *, model: str | None = None, gpu: str | None = Non
                             log=log)
     held_back = stream_held_back(decode)
     if held_back:
-        raise CalibrationError(
-            f"the tokens of the answers did not arrive one by one: {held_back}. Something "
-            "between this machine and the engine holds the stream back and passes it on in "
-            "pieces, as a proxy that buffers does. The time between tokens cannot be measured "
-            "through it. Run the command where it reaches the engine directly.")
+        raise CalibrationError(_HELD_BACK.format(sign=held_back))
     # The engine counts every prompt token it is asked for. The check below compares that count
     # for its own requests, and this one does it for the timing: other traffic that stops
     # before the check has still been in every timing. A run that preempted can count a prompt

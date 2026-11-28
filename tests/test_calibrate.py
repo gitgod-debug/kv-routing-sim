@@ -1093,3 +1093,28 @@ def test_a_proxy_from_the_environment_is_said(monkeypatch):
     answers = _answers(PREFIX + CAPACITY)
     assert any("requests go through the proxy proxy.test:3128" in note
                for note in probe(_Canned(answers)).notes)
+
+
+class _AllAtTheEnd(_Scripted):
+    """A proxy that hands each answer over whole when it is complete, and the answers of one cell
+    complete a moment apart."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.nth = 0
+
+    def stream(self, model, ids, max_tokens):
+        rec = super().stream(model, ids, max_tokens)
+        with self.lock:
+            self.nth += 1
+            end = rec["t_last"] + 0.0005 * (self.nth % 7)
+        return {**rec, "t_first": end, "t_last": end, "t_chunks": [end] * len(rec["t_chunks"])}
+
+
+def test_answers_handed_over_whole_are_called_that_and_not_requests_that_waited():
+    """Each answer arrives at its end, so one seems to start after another has ended. The reason
+    given was a batch limit below 2."""
+    with pytest.raises(CalibrationError) as caught:
+        calibrate(_AllAtTheEnd(), **SMALL, **QUIET)
+    assert "did not arrive one by one" in str(caught.value)
+    assert "ran together" not in str(caught.value)
