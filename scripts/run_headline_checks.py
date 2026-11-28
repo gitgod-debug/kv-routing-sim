@@ -185,8 +185,9 @@ def render(payload: dict[str, Any]) -> str:
          f"second. Calibration A. Target: p95 time to first token at most {cfg['target_ms']:,} "
          "ms. Registered in "
          "`configs/headline_checks.yaml` before any run. Made by "
-         f"`scripts/run_headline_checks.py` at commit `{payload['git_sha']}`. These are simulated "
-         "T4 figures on generated traffic."),
+         f"`scripts/run_headline_checks.py`, generated `{payload['date_utc']}` at "
+         f"`{payload['git_sha']}`{' (dirty tree)' if payload['git_dirty'] else ''}. These are "
+         "simulated T4 figures on generated traffic."),
         "",
         f"## D1. The same traffic, ten times as long: {verdict(d1['decision']['holds'])}",
         "",

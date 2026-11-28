@@ -196,17 +196,17 @@ The method set for this project asks for five seeds, and a paired interval on
 every row that compares a policy with the baseline. The test behind half of the old headline was
 decided inside that margin, so that half is "not settled" below.
 
+**Release 0.2.1 fixes how the tool reads what you give it.** No stored result changed, and the
+engine is that of 0.2.0. A third review, made from the installed package, found inputs that gave a
+wrong answer without a warning: a text log with token counts, a log without session ids, and
+fields of the cost model that were never read. See [what changed in 0.2.1](#what-changed-in-021).
+
 **Release 0.2.0 fixed a defect of the engine.** It was found on 27 November 2026. Every result
 that it could change was derived again. With 64 prompts, the answer of one calibration changed.
 The cache counts of the exactness tests did not change. One predicted hit rate of the two-replica
 check moved, from 0.8214 to 0.8230. See [what changed in 0.2.0](#what-changed-in-020). The release
 also fixes how the tool reads your own logs, for example their time order, missing answer lengths
 and timestamps in milliseconds.
-
-**Release 0.2.1 fixes how the tool reads what you give it.** No stored result changed, and the
-engine is that of 0.2.0. A third review, made from the installed package, found inputs that gave a
-wrong answer without a warning: a text log with token counts, a log without session ids, and
-fields of the cost model that were never read. See [what changed in 0.2.1](#what-changed-in-021).
 
 **Not new.** The routing result was published first (SMetric, LMetric). NVIDIA ships a larger
 simulator for the same question. Three more simulators checked against live engines were published
@@ -220,6 +220,70 @@ Nothing was filed from this repository.
 **Demo.** The demo page is live at
 [gitgod-debug.github.io/kv-routing-sim](https://gitgod-debug.github.io/kv-routing-sim/). The package
 is on PyPI: `pip install kv-routing-sim` (see Install).
+
+## What changed in 0.2.1
+
+Release 0.2.1 changes no stored result. The engine, the cache model and every number above are
+those of 0.2.0, and `python scripts/reproduce.py` gives the same files with both. A third review
+(28 November 2026) used only the package from PyPI, as a new user would. It found inputs that gave
+a wrong answer without a warning. 0.2.1 fixes them.
+
+<details>
+<summary><b>What was fixed, and what is known and not changed</b></summary>
+
+**Your own log.**
+- A log with prompt text and the engine's token counts (`--format-in openai-log` with a `usage`
+  block) gave hit rates that were far too low. The count set the length of a prompt, the text set
+  its blocks, and the tokens in between could never be a hit. With a count twice the text's
+  estimate, the same prompt sent three times scored a third where two thirds is right. Now the
+  text is cut into stand-in tokens, and one factor
+  for the whole log makes their total equal the log's own count. Tool definitions and tool calls
+  are read as part of the prompt.
+- A log without session ids was sized with `session-sticky` as one of the choices, though that
+  policy then routes like `least-loaded`. The report now says so, and it says when every request
+  has the same session id.
+- The report states what it read: requests, sessions, time span and tokens. A log in the wrong
+  time unit, or a field that is not a session id, shows there first.
+- Token ids written as `12.0` under `prompt` were read as text. A token count that disagreed
+  with the token ids beside it was believed. One `timestamp: 0` in a log of epoch times made the
+  trace 56 years long. Each is read correctly now, or skipped and counted.
+- `--format json` now carries the same warnings as the Markdown report, in `notes`, and the
+  version that wrote it.
+
+**The cost model.** `compute.gpus_per_instance` was never read, so an instance with four GPUs was
+charged once for each replica. It is read now: an instance is paid for whole. A mistyped field
+name is refused. `--tpot-slo-ms` now replaces a per-token limit set in the cost model. Before,
+`--tpot-slo-ms 0` was ignored in that case, though the help said that 0 turns the limit off.
+
+**`kvsim calibrate`.** Every run used the same random prompts. A second run against an engine
+that still held them in its cache timed cached prompts as new ones, and could fit a prefill cost
+of zero. Now every run draws new prompts, and a prompt that should be new and is found in the
+cache stops the run. The command no longer replaces a calibrated profile with one that failed
+its check, and it exits with code 3 in that case, not 1. Several options that ended in a
+traceback now end in one line.
+
+**Smaller things.** `kvsim --version`. `smetric-local` uses the run's first-token target as its
+deadline, where it always used 2 s. `kvsim generate` writes a trace as it makes it, so a long
+trace no longer needs gigabytes of memory, and sessions 5,899 apart no longer share token ids (no
+stored result used a trace that large). An option that no routing policy takes is refused. The
+source package on PyPI no longer holds the tests: they check the results stored in this
+repository, and run from a clone.
+
+**Known, and not changed.** Each of these would change stored results, so they wait for a release
+that derives those results again.
+- `smetric-local` breaks a tie between two idle replicas by a rounding leftover of its own
+  arithmetic, not by the run's random seed. Its results move about as much as with another seed.
+- `smetric-local` counts a follow-up as "migrated" when its replica would miss the deadline.
+  The balance step can then choose the same replica again, so that count is an upper bound.
+- A request that arrives at the exact instant a step ends is routed before the router hears of
+  that step (`lmetric` and `smetric-local` only). It needs two times that are equal to the last
+  bit, which random arrival times do not give.
+- The AgentX reader gives sessions their start times by their position in the file. The same
+  sessions in another order give a slightly different hit rate.
+- `kvsim replay` runs balanced prefix-affinity with a load weight of 1. The registered tests
+  chose 16. The command has no option for the weight yet.
+
+</details>
 
 ## What changed in 0.2.0
 
@@ -340,70 +404,6 @@ this release found more gaps, and 0.2.0 closes them too:
   `calibrated`.
 - The fleet size, the token scale and the arrival rate have limits. An unwritable output path, a
   malformed engine address and a line nested too deep now end in one line, not in a traceback.
-
-</details>
-
-## What changed in 0.2.1
-
-Release 0.2.1 changes no stored result. The engine, the cache model and every number above are
-those of 0.2.0, and `python scripts/reproduce.py` gives the same files with both. A third review
-(28 November 2026) used only the package from PyPI, as a new user would. It found inputs that gave
-a wrong answer without a warning. 0.2.1 fixes them.
-
-<details>
-<summary><b>What was fixed, and what is known and not changed</b></summary>
-
-**Your own log.**
-- A log with prompt text and the engine's token counts (`--format-in openai-log` with a `usage`
-  block) gave hit rates that were far too low. The count set the length of a prompt, the text set
-  its blocks, and the tokens in between could never be a hit. With a count twice the text's
-  estimate, the same prompt sent three times scored a third where two thirds is right. Now the
-  text is cut into stand-in tokens, and one factor
-  for the whole log makes their total equal the log's own count. Tool definitions and tool calls
-  are read as part of the prompt.
-- A log without session ids was sized with `session-sticky` as one of the choices, though that
-  policy then routes like `least-loaded`. The report now says so, and it says when every request
-  has the same session id.
-- The report states what it read: requests, sessions, time span and tokens. A log in the wrong
-  time unit, or a field that is not a session id, shows there first.
-- Token ids written as `12.0` under `prompt` were read as text. A token count that disagreed
-  with the token ids beside it was believed. One `timestamp: 0` in a log of epoch times made the
-  trace 56 years long. Each is read correctly now, or skipped and counted.
-- `--format json` now carries the same warnings as the Markdown report, in `notes`, and the
-  version that wrote it.
-
-**The cost model.** `compute.gpus_per_instance` was never read, so an instance with four GPUs was
-charged once for each replica. It is read now: an instance is paid for whole. A mistyped field
-name is refused. `--tpot-slo-ms` now replaces a per-token limit set in the cost model. Before,
-`--tpot-slo-ms 0` was ignored in that case, though the help said that 0 turns the limit off.
-
-**`kvsim calibrate`.** Every run used the same random prompts. A second run against an engine
-that still held them in its cache timed cached prompts as new ones, and could fit a prefill cost
-of zero. Now every run draws new prompts, and a prompt that should be new and is found in the
-cache stops the run. The command no longer replaces a calibrated profile with one that failed
-its check, and it exits with code 3 in that case, not 1. Several options that ended in a
-traceback now end in one line.
-
-**Smaller things.** `kvsim --version`. `smetric-local` uses the run's first-token target as its
-deadline, where it always used 2 s. `kvsim generate` writes a trace as it makes it, so a long
-trace no longer needs gigabytes of memory, and sessions 5,899 apart no longer share token ids (no
-stored result used a trace that large). An option that no routing policy takes is refused. The
-source package on PyPI no longer holds the tests: they check the results stored in this
-repository, and run from a clone.
-
-**Known, and not changed.** Each of these would change stored results, so they wait for a release
-that derives those results again.
-- `smetric-local` breaks a tie between two idle replicas by a rounding leftover of its own
-  arithmetic, not by the run's random seed. Its results move about as much as with another seed.
-- `smetric-local` counts a follow-up as "migrated" when its replica would miss the deadline.
-  The balance step can then choose the same replica again, so that count is an upper bound.
-- A request that arrives at the exact instant a step ends is routed before the router hears of
-  that step (`lmetric` and `smetric-local` only). It needs two times that are equal to the last
-  bit, which random arrival times do not give.
-- The AgentX reader gives sessions their start times by their position in the file. The same
-  sessions in another order give a slightly different hit rate.
-- `kvsim replay` runs balanced prefix-affinity with a load weight of 1. The registered tests
-  chose 16. The command has no option for the weight yet.
 
 </details>
 
