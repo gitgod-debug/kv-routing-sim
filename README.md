@@ -253,7 +253,9 @@ a wrong answer without a warning. 0.2.1 fixes them.
 **The cost model.** `compute.gpus_per_instance` was never read, so an instance with four GPUs was
 charged once for each replica. It is read now: an instance is paid for whole. A mistyped field
 name is refused. `--tpot-slo-ms` now replaces a per-token limit set in the cost model. Before,
-`--tpot-slo-ms 0` was ignored in that case, though the help said that 0 turns the limit off.
+`--tpot-slo-ms 0` was ignored in that case, though the help said that 0 turns the limit off. A
+target or a price given without a cost model is refused. Before, it was dropped without a word,
+because without a cost model no target is applied at all.
 
 **`kvsim calibrate`.** Every run used the same random prompts. A second run against an engine
 that still held them in its cache timed cached prompts as new ones, and could fit a prefill cost
