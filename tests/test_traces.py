@@ -959,3 +959,13 @@ def test_the_generator_refuses_a_trace_that_could_not_be_read_back(tmp_path):
         AgenticWorkload(n_sessions=200, arrival_rate=1e-9).write_jsonl(str(tmp_path / "t.jsonl"))
     with pytest.raises(ValueError, match="think_time_s"):
         AgenticWorkload(n_sessions=2, think_time_s=-1.0)
+
+
+def test_a_number_too_large_to_count_anything_skips_the_record(tmp_path):
+    """An answer length of 1e308 was read as a number of 309 digits, and printed as one."""
+    rows = [_vllm("ok", 0), _vllm("float", 1, out=1e308), _vllm("int", 2, out=10**30),
+            _vllm("text", 3, out="9" * 25), {**_vllm("count", 4), "num_prompt_tokens": 1e300}]
+    stats = TraceStats()
+    out = list(adapters.get("vllm-jsonl").read(_jsonl(tmp_path, rows), stats=stats))
+    assert [r.request_id for r in out] == ["ok"]
+    assert stats.skip_reasons == {"invalid_record": 4}

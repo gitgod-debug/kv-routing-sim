@@ -348,9 +348,10 @@ def test_a_cost_model_with_a_bad_value_is_refused(small_trace, tmp_path, change,
     ("kv_cache_blocks", 1, "kv_cache_blocks must be a whole number of at least 2"),
     ("max_num_seqs", 0, "max_num_seqs must be a whole number of at least 1"),
     ("max_num_seqs", 2.5, "max_num_seqs must be a whole number of at least 1"),
-    ("prefill_base_s", -0.001, "prefill_base_s must be a finite number of at least 0"),
-    ("decode_per_seq_s", float("nan"), "decode_per_seq_s must be a finite number of at least 0"),
-    ("decode_base_s", "0.02", "decode_base_s must be a finite number of at least 0"),
+    ("prefill_base_s", -0.001, "prefill_base_s must be a number of seconds from 0 to 3,600"),
+    ("decode_per_seq_s", float("nan"), "decode_per_seq_s must be a number of seconds from 0 to"),
+    ("decode_base_s", "0.02", "decode_base_s must be a number of seconds from 0 to 3,600"),
+    ("prefill_per_token_s", 1e308, "prefill_per_token_s must be a number of seconds from 0 to"),
 ])
 def test_a_profile_with_a_value_no_engine_has_is_refused(small_trace, tmp_path, field, value,
                                                           message):

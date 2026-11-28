@@ -387,10 +387,14 @@ def test_a_log_without_session_ids_says_so_next_to_the_answer(tmp_path):
 
 
 def test_one_session_id_for_every_request_and_ids_on_only_some_are_said(tmp_path):
-    same = replay(_log(tmp_path, [_row(i, session="") for i in range(12)], "same.jsonl"),
+    same = replay(_log(tmp_path, [_row(i, session="api-key-1") for i in range(12)], "same.jsonl"),
                   _options(**FAST))
     (note,) = _notes(same, "Sessions")
     assert note.warning and "all 12 requests have the same session id" in note.text
+    # An empty id is a missing id, not one session that every request is in.
+    empty = replay(_log(tmp_path, [_row(i, session=" ") for i in range(12)], "empty.jsonl"),
+                   _options(**FAST))
+    assert "no request in this log has a session id" in _notes(empty, "Sessions")[0].text
     some = replay(_log(tmp_path, [_row(i, session=None if i % 4 else "keep") for i in range(12)],
                        "some.jsonl"), _options(**FAST))
     (note,) = _notes(some, "Sessions")

@@ -30,6 +30,9 @@ NOT_AN_EPOCH_TIME = 1e8
 # 2% the stand-ins are taken as they are. Beyond a factor of 16 the text is not the whole prompt.
 TEXT_SCALE_TOLERANCE = 0.02
 TEXT_SCALE_RANGE = (1 / 16, 16.0)
+# No request has this many tokens. A larger count is 1e308 or a number of thirty digits, which a
+# log holds where a value went wrong, and it would print as hundreds of digits in a message.
+LARGEST_COUNT = 2**40
 
 
 class RecordMapper(Protocol):
@@ -83,22 +86,26 @@ def whole_number(value: Any) -> int:
     """Read a count: an integer, a float without a fraction, or a string of digits.
 
     Raises ValueError or TypeError for anything else. A bool, 20.7 and "1_0" are refused, where
-    `int()` would give 1, 20 and 10.
+    `int()` would give 1, 20 and 10, and so is a number too large to count anything.
     """
     if isinstance(value, bool):
         raise TypeError("a boolean is not a count")
     if isinstance(value, int):
-        return value
-    if isinstance(value, float):
+        number = value
+    elif isinstance(value, float):
         if not value.is_integer():  # also NaN and the infinities
             raise ValueError(f"{value!r} is not a whole number")
-        return int(value)
-    if isinstance(value, str):
+        number = int(value)
+    elif isinstance(value, str):
         text = value.strip()
-        if not (text.isascii() and text.lstrip("+-").isdigit()):
+        if not (text.isascii() and text.lstrip("+-").isdigit()) or len(text) > 20:
             raise ValueError(f"{value!r} is not a whole number")
-        return int(text)
-    raise TypeError(f"a {type(value).__name__} is not a count")
+        number = int(text)
+    else:
+        raise TypeError(f"a {type(value).__name__} is not a count")
+    if abs(number) > LARGEST_COUNT:
+        raise ValueError("too large to be a count")
+    return number
 
 
 def unique_id(request_id: str, taken: dict[str, int], stats: TraceStats, *,
@@ -216,8 +223,12 @@ def _read_rows(
                 given = fields.get("request_id")
                 automatic = given is None or given == ""
                 request_id = f"r{index}" if automatic else printable(str(given))
+                # An empty session id is a missing one, not a session that every such line is in.
                 sid = fields.get("session_id")
-                session_id = printable(str(sid)) if sid is not None else None
+                if sid is None or (isinstance(sid, str) and not sid.strip()):
+                    session_id = None
+                else:
+                    session_id = printable(str(sid))
             except RECORD_ERRORS:
                 stats.skip("invalid_record")
                 continue

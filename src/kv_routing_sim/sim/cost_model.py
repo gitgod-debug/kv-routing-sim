@@ -22,6 +22,8 @@ from ..cache.capacity import SHAPES, kv_blocks_for
 # provenance: a second calibration of the same engine changes these and nothing else.
 TIMING_FIELDS = ("prefill_base_s", "prefill_per_token_s", "prefill_attn_s", "decode_base_s",
                  "decode_per_seq_s", "decode_per_ctx_token_s")
+# No coefficient of a real engine is an hour. One of 1e308 would turn every latency into infinity.
+LONGEST_STEP_S = 3600.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,9 +177,9 @@ def _profile_from_json(text: str, where: str) -> CostProfile:
     for name in TIMING_FIELDS:
         value = getattr(profile, name)
         if (isinstance(value, bool) or not isinstance(value, (int, float))
-                or not math.isfinite(value) or value < 0):
-            raise ValueError(f"{where}: {name} must be a finite number of at least 0, "
-                             f"got {value!r}")
+                or not math.isfinite(value) or not 0 <= value <= LONGEST_STEP_S):
+            raise ValueError(f"{where}: {name} must be a number of seconds from 0 to "
+                             f"{LONGEST_STEP_S:,.0f}, got {value!r}")
     # "false" in quotes is a string, and a string would count as true.
     if not isinstance(profile.calibrated, bool):
         raise TypeError(f"{where}: calibrated must be true or false, got {profile.calibrated!r}")
