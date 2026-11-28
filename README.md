@@ -186,6 +186,11 @@ check moved, from 0.8214 to 0.8230. See [what changed in 0.2.0](#what-changed-in
 also fixes how the tool reads your own logs, for example their time order, missing answer lengths
 and timestamps in milliseconds.
 
+**Release 0.2.1 fixes how the tool reads what you give it.** No stored result changed, and the
+engine is that of 0.2.0. A third review, made from the installed package, found inputs that gave a
+wrong answer without a warning: a text log with token counts, a log without session ids, and
+fields of the cost model that were never read. See [what changed in 0.2.1](#what-changed-in-021).
+
 **Not new.** The routing result was published first (SMetric, LMetric). NVIDIA ships a larger
 simulator for the same question. Three more simulators checked against live engines were published
 in October and November 2026. See the note under the finding, and the section on related work.
@@ -315,6 +320,65 @@ this release found more gaps, and 0.2.0 closes them too:
   `calibrated`.
 - The fleet size, the token scale and the arrival rate have limits. An unwritable output path, a
   malformed engine address and a line nested too deep now end in one line, not in a traceback.
+
+## What changed in 0.2.1
+
+Release 0.2.1 changes no stored result. The engine, the cache model and every number above are
+those of 0.2.0, and `python scripts/reproduce.py` gives the same files with both. A third review
+(28 November 2026) used only the package from PyPI, as a new user would. It found inputs that gave
+a wrong answer without a warning. 0.2.1 fixes them.
+
+**Your own log.**
+- A log with prompt text and the engine's token counts (`--format-in openai-log` with a `usage`
+  block) gave hit rates that were far too low. The count set the length of a prompt, the text set
+  its blocks, and the tokens in between could never be a hit. With a count twice the text's
+  estimate, the same prompt sent three times scored a third where two thirds is right. Now the
+  text is cut into stand-in tokens, and one factor
+  for the whole log makes their total equal the log's own count. Tool definitions and tool calls
+  are read as part of the prompt.
+- A log without session ids was sized with `session-sticky` as one of the choices, though that
+  policy then routes like `least-loaded`. The report now says so, and it says when every request
+  has the same session id.
+- The report states what it read: requests, sessions, time span and tokens. A log in the wrong
+  time unit, or a field that is not a session id, shows there first.
+- Token ids written as `12.0` under `prompt` were read as text. A token count that disagreed
+  with the token ids beside it was believed. One `timestamp: 0` in a log of epoch times made the
+  trace 56 years long. Each is read correctly now, or skipped and counted.
+- `--format json` now carries the same warnings as the Markdown report, in `notes`, and the
+  version that wrote it.
+
+**The cost model.** `compute.gpus_per_instance` was never read, so an instance with four GPUs was
+charged once for each replica. It is read now: an instance is paid for whole. A mistyped field
+name is refused. `--tpot-slo-ms` now replaces a per-token limit set in the cost model. Before,
+`--tpot-slo-ms 0` was ignored in that case, though the help said that 0 turns the limit off.
+
+**`kvsim calibrate`.** Every run used the same random prompts. A second run against an engine
+that still held them in its cache timed cached prompts as new ones, and could fit a prefill cost
+of zero. Now every run draws new prompts, and a prompt that should be new and is found in the
+cache stops the run. The command no longer replaces a calibrated profile with one that failed
+its check, and it exits with code 3 in that case, not 1. Several options that ended in a
+traceback now end in one line.
+
+**Smaller things.** `kvsim --version`. `smetric-local` uses the run's first-token target as its
+deadline, where it always used 2 s. `kvsim generate` writes a trace as it makes it, so a long
+trace no longer needs gigabytes of memory, and sessions 5,899 apart no longer share token ids (no
+stored result used a trace that large). An option that no routing policy takes is refused. The
+source package on PyPI no longer holds the tests: they check the results stored in this
+repository, and run from a clone.
+
+**Known, and not changed.** Each of these would change stored results, so they wait for a release
+that derives those results again.
+- `smetric-local` breaks a tie between two idle replicas by a rounding leftover of its own
+  arithmetic, not by the run's random seed. Its results move about as much as with another seed.
+- `smetric-local` counts a follow-up as "migrated" when its replica would miss the deadline.
+  The balance step can then choose the same replica again, so that count is an upper bound.
+- A request that arrives at the exact instant a step ends is routed before the router hears of
+  that step (`lmetric` and `smetric-local` only). It needs two times that are equal to the last
+  bit, which random arrival times do not give.
+- The AgentX reader gives sessions their start times by their position in the file. The same
+  sessions in another order give a slightly different hit rate.
+- `kvsim replay` runs balanced prefix-affinity with a load weight of 1. The registered tests
+  chose 16. The command has no option for the weight yet.
 
 ## Ten questions a skeptic should ask
 
@@ -481,9 +545,9 @@ over-estimates the TTFT of an idle replica by ~20 ms.
    `radix-affinity-balanced` (prefix-affinity with a load term, as production routers do it) and
    `session-sticky`. Two are ports of published policies, and you must ask for them by name:
    `lmetric` (LMetric, OSDI '26: new prefill tokens × batch size, with no weight to tune) and
-   `smetric-local` (SMetric's session rule, arXiv 2607.08565, without its global cache tier). The
-   ports were written for this repository, so a result from them is not a result about the
-   authors' systems. Each policy is one file, and a new policy is a new file. `--policies all`
+   `smetric-local` (SMetric's session rule, arXiv 2607.08565, without its global cache tier; its
+   deadline is the run's first-token target). The ports were written for this repository, so a
+   result from them is not a result about the authors' systems. Each policy is one file, and a new policy is a new file. `--policies all`
    means the first seven, as in every registered sweep.
 4. **Sweep and recommendation.** It runs policy × replica count (1–8) and compares them on
    hit rate, p95 TTFT and ₹ per 1k successful requests. Then it recommends one configuration and
@@ -523,10 +587,14 @@ For the newest code on GitHub instead of the last release, install with
 Set your own target and GPU price with `--ttft-slo-ms`, `--tpot-slo-ms` and `--gpu-price-usd`.
 
 It runs on your laptop, and your trace never leaves your machine. Prompts are hashed at the adapter
-boundary, so prompt text never enters the simulator. One caution: a log that has text but no token
-ids (`--format-in openai-log`) is hashed with about four characters counted as one token. The block
-boundaries then differ from the engine's, and this biases the hit rate. If you can, use a log with
-token ids or block hashes.
+boundary, so prompt text never enters the simulator. `kvsim --version` says which release you run.
+
+One caution: a log that has text but no token ids (`--format-in openai-log`) is cut into stand-in
+tokens of about four characters. The block boundaries then differ from the engine's, so the hit
+rates are approximate, and the report says so. If the log also has the engine's token counts
+(`usage.prompt_tokens`), the prompt lengths follow those counts: one factor for the whole log makes
+the totals equal. Tool definitions and tool calls are read as part of the prompt. If you can, use
+a log with token ids or block hashes.
 
 **What your own log needs.** `kvsim replay` reads one request per line. For a vLLM-style log
 (`--format-in vllm-jsonl`, the default), each line is a JSON object with these fields:
@@ -534,15 +602,18 @@ token ids or block hashes.
 | Field | What it is |
 |---|---|
 | `timestamp` | When the request arrived, in seconds. Seconds since the epoch, seconds from any start, and ISO 8601 times all work. Milliseconds are refused: read as seconds, they would make the load a thousand times lower |
-| `prompt_token_ids` | The prompt as the engine's own token ids, after the chat template. A `prompt` given as text also works, with the caution above |
+| `prompt_token_ids` | The prompt as the engine's own token ids, after the chat template. A `prompt` given as text also works, with the caution above. The ids are the prompt: a token count beside them is not used, and the report says when the two differ |
 | `num_generated_tokens` | How many tokens the answer had. A line without it is skipped. If the line has only the request's `max_tokens`, that limit stands in, and the report says so |
-| `session_id` | Optional. Session-sticky routing needs it |
-| `request_id` | Optional. A repeated id is renamed |
+| `session_id` | Optional. Session-sticky routing needs it. Without it each request is a conversation of its own, and the report says so |
+| `request_id` | Optional. A repeated id is renamed, and the report says so |
 
-The lines can be in any order. The report counts every line it could not use, by reason. It also
-warns next to its recommendation when lines were skipped, because the fleet is then sized for less
-traffic than the log had. `--format-in openai-log` reads chat-completion logs with a `usage` block.
-Three public trace formats are read as they are published: `mooncake`, `agentx` and `bailian`.
+The lines can be in any order. The report starts from what it read: how many requests and
+sessions, over what time span, with how many tokens. Check that line first. If the time span is
+not your log's, the timestamps are not in seconds. The report also counts every line it could not
+use, by reason, and it warns next to its recommendation when lines were skipped, because the
+fleet is then sized for less traffic than the log had. `--format json` carries the same sentences
+in `notes`. `--format-in openai-log` reads chat-completion logs with a `usage` block. Three public
+trace formats are read as they are published: `mooncake`, `agentx` and `bailian`.
 
 The profile in that command was measured for this project, on a Tesla T4 with Qwen3-4B and vLLM
 0.30.0. It ships with the package, and so does the cited cost model. Without `--profile`, the
@@ -558,10 +629,18 @@ longer than any prompt its profile was timed on. (`--profile` also takes a path 
 file, and `--cost-model` a path to your own YAML. The shipped files are byte-for-byte copies of
 `configs/profiles/` and `configs/cost_model.yaml`.)
 
+**Your own cost model.** Copy `configs/cost_model.yaml` and change its values. A replica is one
+GPU. `compute.gpus_per_instance` says how many GPUs one instance has, and an instance is paid for
+whole: five replicas on instances of four GPUs cost two instances. `--gpu-price-usd` is the price
+of one GPU. Costs are in rupees. For another currency, put its rate to one US dollar in
+`fx.usd_to_inr` and read the rupee figures as that currency. A field name that the model does
+not have is refused, so a mistyped limit cannot be ignored.
+
 **The target has two halves by default:** p95 time to first token ≤ 2 s, from the cost model, and
 p95 time per output token ≤ 100 ms, from the command (`--tpot-slo-ms`, and `0` turns that half
-off). On a T4 the second half is the hard one. Expect about twice the GPUs of the first-token
-tables above, and "no configuration met the SLO" on a small fleet.
+off). An option replaces the cost model's own limit, for either half. On a T4 the second half is
+the hard one. Expect about twice the GPUs of the first-token tables above, and "no configuration
+met the SLO" on a small fleet.
 
 To get numbers for your own setup, point `kvsim calibrate` at your running vLLM (with prefix
 caching on). It fits C2's context-aware timing model to your GPU and model. It times decode steps
@@ -575,7 +654,10 @@ kvsim replay trace.jsonl --policies all --replicas 1-8 --profile mine.json --cos
 ```
 
 If the cache check misses (by more than 5%, or on the cached tokens of any single request), the
-profile is written but not marked as calibrated, and the command exits with code 1.
+profile is written but not marked as calibrated, and the command exits with code 3. It does not
+replace a calibrated profile: it writes next to it, as `mine.not-calibrated.json`. Every run sends
+new random prompts, so that the engine's cache cannot hold them from an earlier run. `--seed`
+repeats a run's prompts, and is only right for an engine that has been restarted.
 
 **Tested on a real T4 in three registered tests: C1, C3 and C4. C4 is described further down.**
 - **C1:** its cache check was exact for the cached tokens of all 48 requests (9,840 of 13,776
@@ -625,7 +707,7 @@ configuration once more with every timing coefficient 5% larger, which is how mu
 calibration of the same GPU can differ. Then it prints how far the p95 latencies moved:
 
 ```text
-At the edge: with timings 5% slower this configuration no longer meets the SLO (p95 TTFT 644 to 708 ms (×1.10); p95 time per token 93 to 100 ms (×1.07)). Two calibrations of the same GPU differ by that much: allow one replica more.
+At the edge: with timings 5% slower this configuration no longer meets the SLO on every seed (p95 TTFT 643.7 to 707.9 ms (×1.10); p95 time per token 93.4 to 99.7 ms (×1.07); these are means over the seeds). Two calibrations of the same GPU differ by that much: allow one replica more.
 ```
 
 The example above ends with this line. When there is room to spare, it reads "Not at the edge",
@@ -753,8 +835,9 @@ The rule: everything in `artifacts/results/` must be reproducible by running a s
 
 **Two engines.** The stored results come from the engine of release 0.2.0. The files that release
 0.1.2 wrote and 0.2.0 changed are kept in `artifacts/results/v0.1.2/`, byte for byte. The old
-engine is still in the code, for single runs and for the tests: `run(..., engine_version="0.1.2")`,
-or `with use_engine("0.1.2"):` in the same process. The grid scripts start worker processes, and
+engine is still in the code, for single runs and for the tests. Both names are in
+`kv_routing_sim.sim.engine`: `run(..., engine_version="0.1.2")`, or `with use_engine("0.1.2"):`
+in the same process. The grid scripts start worker processes, and
 from Python 3.14 on, and on macOS, those do not inherit it. To compute a grid of 0.1.2 again,
 check out tag `v0.1.2` or install release 0.1.2. The predictions that were registered before the
 GPU runs were made with the old engine, and the tests check them with it.

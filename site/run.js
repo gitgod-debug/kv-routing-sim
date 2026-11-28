@@ -301,8 +301,8 @@
     const swept = Math.max(...report.points.map((p) => p.n_replicas));
     $("results").hidden = false;
 
-    // Policies that hold the target on the same replica count as the package's pick. The rupee gap
-    // between them is noise, so a tie names them all and no winner. The pick is the cheapest.
+    // Policies that hold the target on the same replica count as the package's pick. The same
+    // fleet costs the same to run, so a tie names them all and no winner. The pick is the cheapest.
     const tied = new Set(chosen && chosen.meets_slo ? rec.tied_with || [] : []);
     if (tied.size) {
       const names = [...new Set(report.points.map((p) => p.policy))]
@@ -311,8 +311,9 @@
       $("answer").innerHTML = `<strong>${replicas(chosen.n_replicas)}</strong> ` +
         `${chosen.n_replicas === 1 ? "is" : "are"} enough, with any of these policies: ` +
         `${names.join(" · ")}. The cheapest costs ${rupees(chosen.inr_per_1k_requests)} per 1,000 ` +
-        `requests that met the target, and the rupee gap between them is noise. The table shows ` +
-        `how they differ in latency and hit rate.`;
+        `requests that met the target. The same fleet costs the same to run: the rupee gap ` +
+        `between them only counts how many requests each kept within the target. The table ` +
+        `shows how they differ in latency and hit rate.`;
     } else if (chosen && chosen.meets_slo) {
       // With a per-token limit, that limit is part of the answer, so the banner shows both.
       const perToken = settings.tpot_slo_ms > 0 ? `, p95 per token ${milliseconds(chosen.p95_tpot_ms)}` : "";
@@ -331,7 +332,7 @@
     let info = result.notes.filter((n) => !n.warning).map((n) => n.text);
     if (tied.size) {
       // The banner states the tie. The package's other notes are about its pick.
-      // A cost gap to round-robin is that same noise when round-robin is one of the tied.
+      // A cost gap to round-robin says as little when round-robin is one of the tied.
       info = info.filter((text) => !text.startsWith("tied on replicas with") &&
         !(text.startsWith("vs round-robin") && tied.has("round-robin")));
       info.unshift(`The notes below are for ${labelOf(chosen.policy)}, the cheapest of them.`);
