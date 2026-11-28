@@ -1,6 +1,6 @@
 """The `kvsim` command line.
 
-    kvsim replay    trace.jsonl --policies all --replicas 1-8 --format md \
+    kvsim replay    trace.jsonl --policies all --replicas 1-8 \\
                     --profile t4-qwen3-4b-vllm0.30.0-ctx --cost-model default
     kvsim generate  --sharing 0.6 --out trace.jsonl
     kvsim crossover --sharing 0.1,0.3,0.5,0.7,0.9 --rates 4,8,16 --profile <profile.json>
@@ -355,7 +355,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     r = sub.add_parser("replay", help="replay a trace through routing policies")
-    r.add_argument("trace")
+    r.add_argument("trace", help="the log or trace file to replay (.gz is read too)")
     r.add_argument("--policies", default="all",
                    help="comma-separated names, or 'all' for the seven standard policies; the two "
                         "ported published ones are asked for by name: lmetric, smetric-local")
@@ -365,8 +365,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="how many times each policy and replica count is run, each with another "
                         "seed for the policies' random tie-breaks (default: %(default)s, at most "
                         f"{MAX_SEEDS:,}). A configuration meets the target only if every run does")
-    r.add_argument("--block-size", type=int, default=16)
-    r.add_argument("--format-in", default="vllm-jsonl", choices=sorted(adapters.REGISTRY))
+    r.add_argument("--block-size", type=int, default=16,
+                   help="tokens in one cache block; must be the profile's (default: %(default)s)")
+    r.add_argument("--format-in", default="vllm-jsonl", choices=sorted(adapters.REGISTRY),
+                   help="the kind of file the trace is (default: %(default)s)")
     r.add_argument("--token-scale", type=float, default=None,
                    help="factor on every token count, for the agentx, bailian and mooncake "
                         "formats (default: the reader's own, 1/32 for agentx and 1 otherwise)")
@@ -382,8 +384,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "sizes on the first token alone")
     r.add_argument("--gpu-price-usd", type=float, default=None,
                    help="price of one GPU per hour in US dollars; replaces the cost model's")
-    r.add_argument("--format", default="md", choices=("md", "json"))
-    r.add_argument("--out", default=None)
+    r.add_argument("--format", default="md", choices=("md", "json"),
+                   help="the report as Markdown, or as JSON with the same warnings in `notes`")
+    r.add_argument("--out", default=None, help="write the report to this file, not to the screen")
     r.add_argument("--no-edge-check", action="store_true",
                    help="skip the check of how close to saturation the recommended configuration "
                         "sits (one extra run per seed, on timings 5%% slower)")
@@ -393,33 +396,48 @@ def build_parser() -> argparse.ArgumentParser:
     r.set_defaults(func=cmd_replay)
 
     g = sub.add_parser("generate", help="write a synthetic agentic trace")
-    g.add_argument("--out", required=True)
-    g.add_argument("--sessions", type=int, default=200)
-    g.add_argument("--turns", type=int, default=6)
-    g.add_argument("--sharing", type=float, default=0.6)
-    g.add_argument("--rate", type=float, default=10.0)
+    g.add_argument("--out", required=True, help="the file to write, in the vllm-jsonl format")
+    g.add_argument("--sessions", type=int, default=200,
+                   help="how many conversations (default: %(default)s)")
+    g.add_argument("--turns", type=int, default=6,
+                   help="requests in each conversation; each re-sends all that came before "
+                        "(default: %(default)s)")
+    g.add_argument("--sharing", type=float, default=0.6,
+                   help="share of an average prompt that is the shared system prompt, from 0 to "
+                        "below 1 (default: %(default)s)")
+    g.add_argument("--rate", type=float, default=10.0,
+                   help="new conversations per second (default: %(default)s)")
     g.add_argument("--system-prompts", type=int, default=1,
                    help="distinct shared system prompts (tenants), drawn Zipf-like per session")
-    g.add_argument("--seed", type=int, default=0)
+    g.add_argument("--seed", type=int, default=0,
+                   help="seed of the arrival times: the same seed gives the same file "
+                        "(default: %(default)s)")
     g.set_defaults(func=cmd_generate)
 
     c = sub.add_parser("crossover", help="which policy wins across prefix sharing and load")
-    c.add_argument("--policies", default="least-loaded,radix-affinity-balanced,session-sticky")
-    c.add_argument("--sharing", default="0.1,0.3,0.5,0.7,0.9")
-    c.add_argument("--rates", default="4,8,16,32")
-    c.add_argument("--replicas", type=int, default=4)
-    c.add_argument("--seeds", type=int, default=3)
-    c.add_argument("--sessions", type=int, default=150)
+    c.add_argument("--policies", default="least-loaded,radix-affinity-balanced,session-sticky",
+                   help="comma-separated policy names (default: %(default)s)")
+    c.add_argument("--sharing", default="0.1,0.3,0.5,0.7,0.9",
+                   help="shared-prompt shares to try, each from 0 to below 1")
+    c.add_argument("--rates", default="4,8,16,32",
+                   help="loads to try, in new conversations per second")
+    c.add_argument("--replicas", type=int, default=4,
+                   help="the one fleet size every cell runs on (default: %(default)s)")
+    c.add_argument("--seeds", type=int, default=3,
+                   help="runs of each cell, each with another seed (default: %(default)s)")
+    c.add_argument("--sessions", type=int, default=150,
+                   help="conversations in each generated trace (default: %(default)s)")
     c.add_argument("--profile", default=None, help=PROFILE_HELP)
-    c.add_argument("--out", default=None)
+    c.add_argument("--out", default=None, help="write the JSON to this file, not to the screen")
     c.set_defaults(func=cmd_crossover)
 
     p = sub.add_parser("profiles", help="the measured profiles, and how far a setup is from them")
     p.add_argument("--gpu", default=None, help='as nvidia-smi names it, e.g. "Tesla T4"')
-    p.add_argument("--model", default=None)
+    p.add_argument("--model", default=None, help="the served model, e.g. Qwen/Qwen3-4B")
     p.add_argument("--engine-version", default=None, help="vLLM's version, e.g. 0.30.0")
-    p.add_argument("--block-size", type=int, default=None)
-    p.add_argument("--max-num-seqs", type=int, default=None)
+    p.add_argument("--block-size", type=int, default=None, help="tokens in one cache block")
+    p.add_argument("--max-num-seqs", type=int, default=None,
+                   help="the engine's limit on requests in one batch")
     p.add_argument("--engine", default=None,
                    help="a running vLLM to read the model, version, block size and max_num_seqs "
                         "from; the GPU is not served over HTTP, so give --gpu as well")
@@ -437,22 +455,28 @@ def build_parser() -> argparse.ArgumentParser:
     cal.add_argument("--name", default=None, help="profile name (default: gpu-model-vllmVERSION)")
     cal.add_argument("--kv-blocks", type=int, default=None,
                      help="KV capacity in blocks, if the engine does not report it")
-    cal.add_argument("--block-size", type=int, default=None)
-    cal.add_argument("--max-num-seqs", type=int, default=None)
-    cal.add_argument("--prefill-lengths", default="64,128,256,512,768,1024,1536,2048")
+    cal.add_argument("--block-size", type=int, default=None,
+                     help="tokens in one cache block, if the engine does not report it")
+    cal.add_argument("--max-num-seqs", type=int, default=None,
+                     help="the engine's batch limit, if the engine does not report it")
+    cal.add_argument("--prefill-lengths", default="64,128,256,512,768,1024,1536,2048",
+                     help="prompt lengths timed with nothing cached (default: %(default)s)")
     cal.add_argument("--prefill-cached", default="256,768,1280",
                      help="cached-prefix lengths: new tokens are timed after each (0 = none)")
     cal.add_argument("--prefill-new", default="64,256,704",
                      help="new-token counts timed after each cached prefix")
     cal.add_argument("--reps", type=int, default=3,
                      help="repeats of every timing cell; the profile keeps the fit of each")
-    cal.add_argument("--decode-batches", default="1,2,4,8,16")
+    cal.add_argument("--decode-batches", default="1,2,4,8,16",
+                     help="how many requests decode at once in each cell (default: %(default)s)")
     cal.add_argument("--decode-contexts", default="32,512,1024",
                      help="prompt lengths for the decode cells: they fit the context term")
     cal.add_argument("--decode-tokens", type=int, default=64,
                      help="tokens generated in each decode cell (at least 10)")
-    cal.add_argument("--check-sessions", type=int, default=16)
-    cal.add_argument("--check-turns", type=int, default=3)
+    cal.add_argument("--check-sessions", type=int, default=16,
+                     help="conversations in the cache check (default: %(default)s)")
+    cal.add_argument("--check-turns", type=int, default=3,
+                     help="requests in each of them (default: %(default)s)")
     cal.add_argument("--max-error", type=float, default=0.05,
                      help="largest relative hit-rate error that still counts as calibrated")
     cal.add_argument("--token-range", default="1000,30000",
