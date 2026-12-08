@@ -592,8 +592,11 @@ def _common_steps(recs: list[dict[str, Any]], skip: int) -> list[float]:
     request is timed only from the moment the last request of the cell had its first token, to
     the moment the first one had its last. A request is never timed before its token `skip`. On
     an engine that starts every request of the cell in its first steps this is the request's
-    whole answer from token `skip` on. Half a step of slack keeps the tokens of the step in
-    which the first request ends, which reach this machine microseconds apart.
+    whole answer from token `skip` on. Half of the request's shortest gap is the slack that
+    keeps the tokens of the step in which the first request ends, which reach this machine
+    microseconds apart. The shortest gap, not a typical one: while prompts are still read the
+    steps are long, and half of such a step would take in steps after the first request has
+    ended, which run a smaller batch.
     """
     all_started = max(r["t_first"] for r in recs)
     first_done = min(r["t_chunks"][-1] for r in recs)
@@ -602,8 +605,7 @@ def _common_steps(recs: list[dict[str, Any]], skip: int) -> list[float]:
         return steps
     for r in recs:
         chunks = r["t_chunks"]
-        gaps = sorted(b - a for a, b in itertools.pairwise(chunks))
-        slack = gaps[len(gaps) // 2] / 2 if gaps else 0.0
+        slack = min((b - a for a, b in itertools.pairwise(chunks)), default=0.0) / 2
         start = max(skip, next((k for k, t in enumerate(chunks) if t >= all_started),
                                len(chunks)))
         end = max((k for k, t in enumerate(chunks) if t <= first_done + slack), default=-1)
@@ -654,6 +656,8 @@ def measure_decode(engine: Engine, info: EngineInfo, rng: random.Random, *,
                     with ThreadPoolExecutor(max_workers=b) as pool:
                         recs = list(pool.map(
                             lambda ids: engine.stream(info.model, ids, output_tokens), prompts))
+                except CalibrationError:  # a request's own refusal, such as a redirect
+                    raise
                 except RuntimeError as exc:  # "can't start new thread": too little memory
                     raise CalibrationError(
                         f"could not start the {b} requests of a decode cell at once ({exc}). "

@@ -775,8 +775,8 @@ Other names are read too: `arrival_time` or `created` for the time, `input` or `
 the prompt, `completion_tokens` for the answer's length, `conversation_id` for the session. The
 report's second line names the fields it read. `text` and `token_ids` are never read as the
 prompt, because in the engine's own responses they hold the answer. `user_id` is read as the
-session when no other field names one, and the report then says that it keeps a user's requests
-together, not a conversation's. A `model` field is read too: a log that names several models
+session when no line of the log has a session id, and the report then says that it keeps a
+user's requests together, not a conversation's. A `model` field is read too: a log that names several models
 keeps their prompts apart in the cache, and the report says so. If they are separate models,
 split the log, because each has a fleet of its own.
 

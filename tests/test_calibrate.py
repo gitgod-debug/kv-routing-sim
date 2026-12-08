@@ -1280,3 +1280,43 @@ def test_the_prefill_fit_recovers_a_known_attention_term(attn):
     assert profile["prefill_per_token_s"] == pytest.approx(2e-5, rel=1e-6)
     # Less the few microseconds that a request to this engine takes here (`network_round_trip`).
     assert profile["prefill_base_s"] == pytest.approx(0.002, abs=1e-5)
+
+
+
+def test_a_short_common_span_is_not_stretched_into_steps_of_a_smaller_batch():
+    """Eight requests start two steps apart, with steps of 10 ms while prompts are read and of
+    4 ms after. With 24 tokens most gaps of an early request are long ones. Half of a typical
+    gap as slack took in the steps after the first request had ended, when fewer requests run.
+    The slack is half of the shortest gap, and every request timed gives the step of all
+    eight."""
+    from kv_routing_sim.calib.calibrate import DECODE_SKIP_TOKENS, _common_steps
+
+    prefill_s, step_s, b, tokens = 0.010, 0.004, 8, 24
+
+    def end_of(step):   # steps 1 to 2b read prompts, and a step with fewer requests is shorter
+        return min(step, 2 * b) * prefill_s + max(0, step - 2 * b) * step_s
+
+    recs = []
+    for k in range(b):
+        chunks = [end_of(2 * (k + 1) + j) for j in range(tokens)]
+        # After the first request has ended, each step is shorter by the request that left.
+        first_done = end_of(2 + tokens - 1)
+        chunks = [t if t <= first_done else first_done + (t - first_done) * 0.5 for t in chunks]
+        recs.append({"t_send": 0.0, "t_first": chunks[0], "t_last": chunks[-1],
+                     "t_chunks": chunks})
+    steps = _common_steps(recs, DECODE_SKIP_TOKENS)
+    assert steps and all(s == pytest.approx(step_s, rel=1e-9) for s in steps)
+
+
+def test_a_refusal_inside_a_decode_cell_keeps_its_own_words():
+    """A request of a cell that is refused, such as by a redirect, raised an error that the
+    guard for "cannot start a thread" took for its own."""
+    class _RefusesInACell(_Scripted):
+        def stream(self, model, ids, max_tokens):
+            if threading.current_thread() is not threading.main_thread():
+                raise CalibrationError("http://engine answers with a redirect (HTTP 301)")
+            return super().stream(model, ids, max_tokens)
+
+    with pytest.raises(CalibrationError) as caught:
+        calibrate(_RefusesInACell(), **SMALL, **QUIET)
+    assert str(caught.value) == "http://engine answers with a redirect (HTTP 301)"
