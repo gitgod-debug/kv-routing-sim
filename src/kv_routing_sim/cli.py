@@ -171,11 +171,19 @@ def _duration(seconds: float) -> str:
 
 
 def cmd_generate(args: argparse.Namespace) -> int:
+    for flag, value in (("--sessions", args.sessions), ("--turns", args.turns),
+                        ("--system-prompts", args.system_prompts)):
+        if value < 1:
+            raise ConfigError(f"{flag} must be at least 1")
+    if not 0 <= args.sharing < 1:
+        raise ConfigError("--sharing must be at least 0 and below 1")
     _check_out(args.out, required=True)
     out = Path(args.out)
     # A file is written under another name and renamed when it is whole, so that a run that is
     # stopped leaves no trace cut inside a line. A pipe or a device is written as it is.
     part = out if out.exists() and not out.is_file() else out.with_name(out.name + ".part")
+    # A `kill` ends the command through the `finally` below, which removes the part file.
+    previous = _on_signal(signal.SIGTERM, _terminated)
     try:
         workload = AgenticWorkload(
             n_sessions=args.sessions,
@@ -195,6 +203,8 @@ def cmd_generate(args: argparse.Namespace) -> int:
     finally:
         if part != out:
             part.unlink(missing_ok=True)
+        if previous is not _NOT_SET:
+            _on_signal(signal.SIGTERM, previous)
     print(to_json(summary, indent=2))
     print(f"\nwrote {args.out}")
     return 0
@@ -297,10 +307,19 @@ def _stop_at_once(signum: int, frame: Any) -> None:
 
 def _on_interrupt(handler: Any) -> Any:
     """Set what Ctrl-C does and return what it did before. Only the main thread may set it."""
+    return _on_signal(signal.SIGINT, handler)
+
+
+def _on_signal(signum: int, handler: Any) -> Any:
+    """Set a signal's handler and return the one before. Only the main thread may set it."""
     try:
-        return signal.signal(signal.SIGINT, handler)
-    except ValueError:  # not the main thread: Ctrl-C stays as it was
+        return signal.signal(signum, handler)
+    except ValueError:  # not the main thread: the signal stays as it was
         return _NOT_SET
+
+
+def _terminated(signum: int, frame: Any) -> None:
+    raise SystemExit(143)
 
 
 def cmd_calibrate(args: argparse.Namespace) -> int:
@@ -456,6 +475,16 @@ def _api_key(args: argparse.Namespace) -> str | None:
     return args.api_key or os.environ.get("VLLM_API_KEY") or None
 
 
+def _away_from_closed_pipe() -> int:
+    """The reader of the output closed it, as `| head` does. Python would say so once more when it
+    closes stdout, so stdout is pointed away. Returns the shell's code for it."""
+    try:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    except (OSError, ValueError):
+        pass
+    return 141
+
+
 def _say(*parts: object) -> None:
     """A progress line, written at once: through a pipe nothing would show until the end.
 
@@ -465,10 +494,7 @@ def _say(*parts: object) -> None:
     try:
         print(*parts, flush=True)
     except BrokenPipeError:
-        try:
-            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        except (OSError, ValueError):
-            pass
+        _away_from_closed_pipe()
 
 
 def cmd_profiles(args: argparse.Namespace) -> int:
@@ -611,12 +637,14 @@ def _emit(text: str, out: str | None) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="kvsim", description=__doc__,
+    # No abbreviations: `kvsim replay --seed 1` was read as `--seeds 1`, an option of another
+    # meaning, and `--tpot 0` as `--tpot-slo-ms 0`.
+    parser = argparse.ArgumentParser(prog="kvsim", description=__doc__, allow_abbrev=False,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", action="version", version=f"kvsim {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    r = sub.add_parser("replay", help="replay a trace through routing policies")
+    r = sub.add_parser("replay", allow_abbrev=False, help="replay a trace through routing policies")
     r.add_argument("trace", help="the log or trace file to replay (.gz is read too)")
     r.add_argument("--policies", default="all",
                    help="comma-separated names, or 'all' for the seven standard policies; the two "
@@ -660,7 +688,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "repeat); the replica counts are then shown without their spread")
     r.set_defaults(func=cmd_replay)
 
-    g = sub.add_parser("generate", help="write a synthetic agentic trace")
+    g = sub.add_parser("generate", allow_abbrev=False, help="write a synthetic agentic trace")
     g.add_argument("--out", required=True, help="the file to write, in the vllm-jsonl format")
     g.add_argument("--sessions", type=_whole, default=200,
                    help="how many conversations (default: %(default)s)")
@@ -679,7 +707,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "(default: %(default)s)")
     g.set_defaults(func=cmd_generate)
 
-    c = sub.add_parser("crossover", help="which policy wins across prefix sharing and load")
+    c = sub.add_parser("crossover", allow_abbrev=False,
+                       help="which policy wins across prefix sharing and load")
     c.add_argument("--policies", default="least-loaded,radix-affinity-balanced,session-sticky",
                    help="comma-separated policy names (default: %(default)s)")
     c.add_argument("--sharing", default="0.1,0.3,0.5,0.7,0.9",
@@ -698,7 +727,8 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--out", default=None, help="write the JSON to this file, not to the screen")
     c.set_defaults(func=cmd_crossover)
 
-    p = sub.add_parser("profiles", help="the measured profiles, and how far a setup is from them")
+    p = sub.add_parser("profiles", allow_abbrev=False,
+                       help="the measured profiles, and how far a setup is from them")
     p.add_argument("--gpu", default=None, help='as nvidia-smi names it, e.g. "Tesla T4"')
     p.add_argument("--model", default=None, help="the served model, e.g. Qwen/Qwen3-4B")
     p.add_argument("--engine-version", default=None, help="vLLM's version, e.g. 0.30.0")
@@ -713,7 +743,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_profiles)
 
     cal = sub.add_parser(
-        "calibrate", help="fit a timing profile to your running vLLM and check the cache model"
+        "calibrate", allow_abbrev=False,
+        help="fit a timing profile to your running vLLM and check the cache model"
     )
     cal.add_argument("--engine", default="http://localhost:8000",
                      help="the vLLM server's address, with or without the /v1 of its API")
@@ -788,7 +819,15 @@ def _text_streams() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    try:
+        args = build_parser().parse_args(argv)
+    except SystemExit:
+        # --help and --version print, then exit. A reader that closed the pipe is found here.
+        try:
+            sys.stdout.flush()
+        except BrokenPipeError:
+            return _away_from_closed_pipe()
+        raise
     _text_streams()
     try:
         code = int(args.func(args))
@@ -800,13 +839,7 @@ def main(argv: list[str] | None = None) -> int:
         print("stopped.", file=sys.stderr)
         return 130
     except BrokenPipeError:
-        # The reader of the output closed it, as `| head` does. Python would say so once more
-        # when it closes stdout, so stdout is pointed away first.
-        try:
-            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        except (OSError, ValueError):
-            pass
-        return 141
+        return _away_from_closed_pipe()
     except MemoryError:
         raise SystemExit(OUT_OF_MEMORY.get(
             args.command,

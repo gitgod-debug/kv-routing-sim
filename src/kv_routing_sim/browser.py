@@ -82,7 +82,7 @@ def reproduce_command(settings: dict[str, Any]) -> str:
                     "--sharing", str(traffic.get("sharing", 0.6)),
                     "--rate", str(traffic.get("rate", DEFAULTS["rate"])),
                     "--seed", str(traffic.get("seed", 0))]
-        if int(traffic.get("system_prompts", 1)) != 1:
+        if _whole(traffic.get("system_prompts", 1), "system prompts", least=1) != 1:
             generate += ["--system-prompts", str(traffic["system_prompts"])]
         lines.append(shlex.join(generate))
         replay_args = ["kvsim", "replay", GENERATED_TRACE]

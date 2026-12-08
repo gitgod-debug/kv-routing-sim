@@ -184,7 +184,9 @@ class _EachKeyOnce(yaml.SafeLoader):
     def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
         seen: set[Any] = set()
         for key_node, _ in node.value:
-            if not isinstance(key_node, yaml.ScalarNode):
+            # `<<: *anchor` merges another mapping in: not a key of this one.
+            if (not isinstance(key_node, yaml.ScalarNode)
+                    or key_node.tag == "tag:yaml.org,2002:merge"):
                 continue
             key = self.construct_object(key_node, deep=deep)
             if key in seen:
@@ -198,7 +200,14 @@ def _number(section: dict[str, Any], key: str, where: str) -> float:
     """A number from the file. YAML reads `yes` as true, and float(True) would be 1.0."""
     value = _present(section, key, where)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(f"{where} must be a number, got {value!r}")
+        hint = ""
+        if isinstance(value, str):
+            try:
+                float(value)
+                hint = ". YAML reads a number such as 1e3 as text: write 1000 or 1.0e+3"
+            except ValueError:
+                pass
+        raise TypeError(f"{where} must be a number, got {value!r}{hint}")
     try:
         return float(value)
     except OverflowError:  # a whole number of hundreds of digits

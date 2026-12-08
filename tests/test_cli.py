@@ -321,7 +321,7 @@ def test_an_engine_that_is_not_an_http_url_is_refused(tmp_path, command):
 
 def test_generate_refuses_no_sessions_and_a_rate_that_is_not_a_number(tmp_path):
     out = tmp_path / "t.jsonl"
-    with pytest.raises(SystemExit, match="n_sessions must be >= 1"):
+    with pytest.raises(SystemExit, match="--sessions must be at least 1"):
         main(["generate", "--out", str(out), "--sessions", "0"])
     with pytest.raises(SystemExit, match="arrival_rate must be a finite number"):
         main(["generate", "--out", str(out), "--rate", "nan"])
@@ -770,3 +770,70 @@ def test_a_cost_model_key_written_twice_is_refused(small_trace, tmp_path):
                                  "  ttft_p95_ms: 2000\n  ttft_p95_ms: 500\n"))
     with pytest.raises(SystemExit, match="the key 'ttft_p95_ms' is written twice"):
         main(["replay", str(small_trace), "--cost-model", str(cost)])
+
+
+
+@pytest.mark.parametrize("args", [["replay", "x.jsonl", "--seed", "1"],
+                                  ["replay", "x.jsonl", "--tpot", "0"],
+                                  ["replay", "x.jsonl", "--no-edge"],
+                                  ["crossover", "--seed", "0"]])
+def test_an_abbreviated_option_is_refused(args, capsys):
+    """`--seed 1` was read as `--seeds 1` by replay, one seed where five were meant."""
+    with pytest.raises(SystemExit) as stop:
+        main(args)
+    assert stop.value.code == 2 and "unrecognized arguments" in capsys.readouterr().err
+
+
+def test_help_into_a_closed_pipe_ends_quietly(tmp_path):
+    import subprocess
+    import sys
+
+    err = tmp_path / "err.txt"
+    for args in ("--help", "replay --help", "--version"):
+        script = (f"{sys.executable} -m kv_routing_sim.cli {args} 2>{err} | true; "
+                  "echo ${PIPESTATUS[0]}")
+        done = subprocess.run(["bash", "-c", script],
+                              capture_output=True, text=True, timeout=60, check=False)
+        assert done.stdout.strip() in ("0", "141"), args
+        assert "Exception ignored" not in err.read_text() and "Traceback" not in err.read_text()
+
+
+def test_a_cost_model_with_a_merge_key_is_read(tmp_path):
+    """The refusal of a key written twice refused YAML's `<<: *anchor` too, which 0.2.0 read."""
+    from kv_routing_sim.eval.cost import CostModel
+
+    path = tmp_path / "merge.yaml"
+    path.write_text("""schema_version: 1
+currency: INR
+note: &dated
+  source: a price list
+  date: "2026-11-01"
+fx:
+  <<: *dated
+  usd_to_inr: 95.87
+compute:
+  <<: *dated
+  sku: Tesla T4
+  price_per_hour_usd: 0.526
+slo:
+  ttft_p95_ms: 2000
+""")
+    model = CostModel.from_yaml(path)
+    assert (model.price_per_hour_usd, model.usd_to_inr) == (0.526, 95.87)
+    path.write_text(path.read_text().replace("  ttft_p95_ms: 2000\n",
+                                             "  ttft_p95_ms: 2000\n  ttft_p95_ms: 500\n"))
+    with pytest.raises(Exception, match="written twice"):
+        CostModel.from_yaml(path)
+    path.write_text(path.read_text().replace("  ttft_p95_ms: 500\n", "").replace(
+        "ttft_p95_ms: 2000", "ttft_p95_ms: 1e3"))
+    with pytest.raises(TypeError, match="write 1000 or 1.0e\\+3"):
+        CostModel.from_yaml(path)
+
+
+def test_generate_names_its_own_options():
+    for args, message in ((["--sessions", "0"], "--sessions must be at least 1"),
+                          (["--turns", "0"], "--turns must be at least 1"),
+                          (["--system-prompts", "0"], "--system-prompts must be at least 1"),
+                          (["--sharing", "1"], "--sharing must be at least 0 and below 1")):
+        with pytest.raises(SystemExit, match=message):
+            main(["generate", "--out", "never.jsonl", *args])

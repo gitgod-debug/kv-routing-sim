@@ -240,7 +240,9 @@ install, and what they found is fixed here too.
   text is cut into stand-in tokens, and each of them counts as the same number of real tokens:
   the sum of the log's counts over the sum of the stand-ins. So the prompt lengths add up to
   the log's own total. A count that is far from the others is left out of that factor, so one
-  wrong count does not move every prompt. A log that holds two kinds of text, such as prose and
+  wrong count does not move every prompt. What counts as far is judged against the ratio of most
+  of the text, not of most requests, so many short chats do not set it for a few long prompts.
+  A log that holds two kinds of text, such as prose and
   ids, gets one factor for both, and the report says how far single prompts are off.
   Tool definitions and tool calls are read as part of the prompt. A long run of characters with
   no space in it, such as Chinese text or a line of JSON, is cut into pieces. Before, such a run
@@ -252,6 +254,17 @@ install, and what they found is fixed here too.
   request has one of its own. In each case `session-sticky` has nothing to keep together. It
   warns when the same requests are in the log twice, with or without request ids. Repeats are
   found by the whole prompt, so prompts that differ only at their end are not taken for one.
+- One field gives the sessions of the whole log. A user id is read only when no line has a
+  session id. Before, a user id filled in for a missing session on single lines, mixed with the
+  real sessions of the others, and nothing was said. `None`, `null`, `NaN`, `n/a`, `-` and
+  `undefined` are a missing session id. The report warns when one session id holds a tenth of
+  the requests and ten times a typical session, which is what a placeholder such as
+  `anonymous` gives.
+- The same request written twice within a second, as two log sinks write it, is found as a
+  repeat. Before, only the same time to the last digit was.
+- The report warns when the log gives answers of 0 tokens, which some proxies write for
+  streamed answers, and when requests reach a context longer than the profile was timed on
+  while they generate their answers.
 - A log that names more than one model in `model` keeps their prompts apart in the cache, as an
   engine does for the adapters of one model, and the report says so. Before, the adapters of
   such a log shared one cache.
@@ -289,7 +302,8 @@ fleet shows fewer rupees. When no fleet meets the SLO, it shows the one closest 
 Before, it showed the lowest first-token time, which can be the fleet farthest from the
 per-token limit. The line under the table says that each row is a mean over the seeds, and
 meets the SLO only when every seed does. The report warns when the first-token target is long
-against the log, because a fleet that is too small can meet such a target on a short log. The
+against the log, because a fleet that is too small can meet such a target on a short log. It
+says when replica counts below the pick were not run, as with `--replicas 1,2,4,8`. The
 results stored in this repository were made by their own scripts, with the rule they
 registered, and are unchanged.
 
@@ -298,11 +312,17 @@ that still held them in its cache timed cached prompts as new ones, and could fi
 of zero. Now every run draws new prompts, and a prompt that should be new and is found in the
 cache stops the run. The command also stops, with the reason, in cases where it wrote a wrong
 profile before: when a proxy holds the stream back and passes the tokens on together or a
-buffer at a time, when the requests of one decode cell did not run together, when something
-else sends requests to the engine during the timing or the check, when another engine answers
+buffer at a time, when the requests of one decode cell never decode all at the same time, when
+something else sends requests to the engine during the timing or the check, when another engine
+answers
 some of the requests, when an option contradicts what the engine itself reports, when a request
-of the decode stage fails, and when one slow request spoils the prefill fit. A cell's requests
-do not run together when the engine's batch limit is below the cell. vLLM does not serve that
+of the decode stage fails, and when one slow request spoils the prefill fit. A request of a
+cell is timed only while every request of the cell decodes. An engine that reads the prompts
+of a cell over several steps, because of its limit on prompt tokens in one step, was timed
+over steps that still read prompts. The time a request takes to reach the engine and come back
+is taken off every time to first token. Before, the network to a remote engine was fitted as a
+cost of the GPU. A failed first request stops the run at once. A cell's requests
+never decode all at once when the engine's batch limit is below the cell. vLLM does not serve that
 limit, so the command assumes 256 unless `--max-num-seqs` is given, and a replay with such a
 profile says that the limit was assumed. A plan that cannot give
 a fit is refused before any timing, not after it. An engine that does not report cached tokens
@@ -332,7 +352,8 @@ profile hold them. The report can be printed where the output is not UTF-8, as o
 Windows through a pipe. `--block-size` can be left out: a trace is hashed in the profile's
 block size, and another size is refused. Ctrl-C and a closed output pipe end every command in
 one line. A replay that runs for more than ten seconds says on stderr how far it is. `--out`
-cannot name a file that the command reads. An option that no routing
+cannot name a file that the command reads. An abbreviated option is refused: `--seed 1` was
+read as `--seeds 1`. A cost model may use YAML's `<<: *anchor`. An option that no routing
 policy takes is refused. The source package on PyPI no longer holds the tests: they check the
 results stored in this repository, and run from a clone.
 

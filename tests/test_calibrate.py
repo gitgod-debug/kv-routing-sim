@@ -1249,3 +1249,34 @@ def test_a_failed_first_request_stops_the_run_at_once():
     with pytest.raises(CalibrationError, match="the first request to the engine failed: HTTP "
                                                "503: not ready"):
         calibrate(_FirstFails(), **SMALL, **QUIET)
+
+
+class _Attention(_Scripted):
+    """Prefill costs 2 ms + 20 us a new token + `attn` a new token per token attended, and the
+    first token comes at the end of a step that also decodes, as in vLLM and the simulator."""
+
+    def __init__(self, attn, **kwargs):
+        super().__init__(**kwargs)
+        self.attn = attn
+
+    def stream(self, model, ids, max_tokens):
+        rec = super().stream(model, ids, max_tokens)
+        if max_tokens != 1:
+            return rec
+        cached = rec["usage"].get("prompt_tokens_details", {}).get("cached_tokens", 0)
+        n = len(ids) - cached
+        extra = self.attn * n * (cached + n / 2) + self.gap_s
+        return {**rec, "t_first": rec["t_first"] + extra, "t_last": rec["t_last"] + extra,
+                "t_chunks": [t + extra for t in rec["t_chunks"]]}
+
+
+@pytest.mark.parametrize("attn", [0.0, 6e-9, 2e-8])
+def test_the_prefill_fit_recovers_a_known_attention_term(attn):
+    """A reviewer saw the attention term at 1.1 to 1.6 times the truth of a stand-in engine. On
+    an engine whose timing has the simulator's own form the fit is exact."""
+    profile, ok = calibrate(_Attention(attn), **SMALL, **QUIET)
+    assert ok
+    assert profile["prefill_attn_s"] == pytest.approx(attn, abs=1e-12)
+    assert profile["prefill_per_token_s"] == pytest.approx(2e-5, rel=1e-6)
+    # Less the few microseconds that a request to this engine takes here (`network_round_trip`).
+    assert profile["prefill_base_s"] == pytest.approx(0.002, abs=1e-5)

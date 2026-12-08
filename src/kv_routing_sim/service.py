@@ -354,7 +354,8 @@ def describe_cost(cost: CostModel | None, *, price_from_options: bool = False) -
         return None
     what = "one GPU (`--gpu-price-usd`)" if price_from_options else f"one {cost.sku}"
     sentence = ("Cost: rupees per 1,000 requests that met the SLO, at "
-                f"${cost.price_per_hour_usd:g} an hour for {what} and ₹{cost.usd_to_inr:g} a "
+                f"${cost.price_per_hour_usd:,.10g} an hour for {what} and "
+                f"₹{cost.usd_to_inr:,.10g} a "
                 "dollar.")
     if cost.gpus_per_instance > 1:
         sentence += (f" One instance holds {cost.gpus_per_instance} GPUs and is paid for whole, "

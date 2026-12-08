@@ -1228,8 +1228,8 @@ def test_replica_counts_that_were_not_run_below_the_pick_are_said():
         return [n.text for n in recommendation_notes(report(counts, chosen))
                 if n.text.startswith("Replica counts")]
 
-    assert gaps([1, 2, 4, 8], 4) == ["Replica counts: 3 was not run, so a fleet smaller than 4 "
-                                     "may meet the SLO too. Run --replicas 3-4 to know."]
-    assert gaps([3, 4, 5], 3) == ["Replica counts: 1 to 2 were not run, so a fleet smaller than "
-                                  "3 may meet the SLO too. Run --replicas 1-3 to know."]
+    assert gaps([1, 2, 4, 8], 4) == [("Replica counts: 3 was not run, so a fleet smaller than 4 "
+                                      "may meet the SLO too. Run --replicas 3-4 to know.")]
+    assert gaps([3, 4, 5], 3) == [("Replica counts: 1 to 2 were not run, so a fleet smaller "
+                                   "than 3 may meet the SLO too. Run --replicas 1-3 to know.")]
     assert gaps([1, 2, 3, 4], 3) == [] and gaps([1, 2], 1) == []
