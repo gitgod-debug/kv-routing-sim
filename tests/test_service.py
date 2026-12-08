@@ -359,6 +359,8 @@ def test_the_report_says_what_traffic_it_read(tmp_path, trace):
     report = replay(trace, _options(**FAST))
     assert report.trace["traffic"] == {
         "sessions": 20, "requests_without_session_id": 0, "largest_session": 3,
+        "largest_session_id": report.trace["traffic"]["largest_session_id"],
+        "median_session": 3, "answers_of_zero_tokens": 0,
         "same_as_an_earlier_request": 0,
         "at_a_shared_arrival_time": 0, "times_in_whole_seconds": False,
         "duration_s": report.trace["traffic"]["duration_s"],
@@ -425,8 +427,8 @@ def test_a_log_held_twice_is_said_next_to_the_answer(tmp_path):
     rows = [_row(i) for i in range(12)]
     report = replay(_log(tmp_path, rows + rows), _options(**FAST))
     (note,) = _notes(report, "Repeated requests")
-    assert note.warning and "12 requests are the same as an earlier one in time, session, " \
-        "prompt and answer length" in note.text
+    assert note.warning and "12 requests are the same as an earlier one in session, prompt " \
+        "and answer length, within a second of it" in note.text
     assert "the same requests twice" in note.text
     assert not _notes(report, "Request ids")  # one sentence for one fact
     # Without request ids nothing was renamed, and nothing was said. The content says it now.
@@ -1071,3 +1073,163 @@ def test_a_profile_marked_calibrated_above_its_own_limit_is_refused(tmp_path, tr
         replay(trace, _options(profile=str(mine), **FAST))
     mine.write_text(json.dumps({**raw, "calibration_error": 0.01}))
     assert replay(trace, _options(profile=str(mine), **FAST)).calibrated
+
+
+
+# What the third review found in the reading of a log.
+
+
+def _base_rows(n_sessions=40, turns=4):
+    """Sessions of `turns` requests, each turn re-sending the conversation so far."""
+    rows = []
+    for s in range(n_sessions):
+        history = list(range(10_000 + 997 * s, 10_000 + 997 * s + 200))
+        for t in range(turns):
+            history = history + list(range(50_000 + 1_000 * s + 37 * t,
+                                           50_000 + 1_000 * s + 37 * t + 60))
+            rows.append({"request_id": f"s{s}t{t}", "timestamp": 1_700_000_000.25 + 3 * s + 7 * t,
+                         "prompt_token_ids": history, "num_generated_tokens": 16,
+                         "session_id": f"s{s}"})
+    return rows
+
+
+def test_a_user_id_never_fills_in_for_a_missing_session_id(tmp_path):
+    """With `session_id: null` on some lines and `user_id` on all, those lines were grouped by
+    user, mixed with the real sessions, and nothing was said."""
+    rows = _base_rows()
+    for row in rows[:16]:
+        row["session_id"] = None
+    plain = replay(_log(tmp_path, rows, "plain.jsonl"), _options(**FAST))
+    with_users = [{**row, "user_id": f"u{i % 5}"} for i, row in enumerate(rows)]
+    report = replay(_log(tmp_path, with_users, "users.jsonl"), _options(**FAST))
+    assert report.trace["traffic"] == plain.trace["traffic"]
+    assert report.points == plain.points
+    assert "16 of 160 requests have no session id" in _notes(report, "Sessions")[0].text
+    assert report.trace["fields_read"]["the session"] == ["session_id"]
+    # A log with users and no session at all is read by user, and the report says so.
+    only_users = [{k: v for k, v in row.items() if k != "session_id"} for row in with_users]
+    report = replay(_log(tmp_path, only_users, "only.jsonl"), _options(**FAST))
+    assert any("the session id was read from `user_id`" in n.text
+               for n in _notes(report, "Sessions"))
+    # The chat format the same way, with `user`.
+    chats = [{"id": row["request_id"], "created": row["timestamp"], "prompt": "x " * 50,
+              "usage": {"completion_tokens": 8}, "user": f"u{i % 5}",
+              **({"session_id": row["session_id"]} if row["session_id"] else {})}
+             for i, row in enumerate(rows)]
+    report = replay(_log(tmp_path, chats, "chats.jsonl"), _options(trace_format="openai-log",
+                                                                   **FAST))
+    assert "16 of 160 requests have no session id" in _notes(report, "Sessions")[0].text
+
+
+def test_placeholders_are_no_session_and_one_huge_session_is_said(tmp_path):
+    rows = _base_rows()
+    for row in rows[:8]:
+        row["session_id"] = None
+    missing = replay(_log(tmp_path, rows, "null.jsonl"), _options(**FAST))
+    for word in ("None", "null", " NaN ", "n/a", "-", "undefined"):
+        for row in rows[:8]:
+            row["session_id"] = word
+        report = replay(_log(tmp_path, rows, "word.jsonl"), _options(**FAST))
+        assert report.trace["traffic"] == missing.trace["traffic"], word
+    # A word the reader cannot know: one session with 96 of 160 requests is said.
+    for row in rows[:96]:
+        row["session_id"] = "anonymous"
+    report = replay(_log(tmp_path, rows, "anon.jsonl"), _options(**FAST))
+    (note,) = [n for n in _notes(report, "Sessions") if "`anonymous`" in n.text]
+    assert note.warning and note.text.startswith(
+        "Sessions: the session id `anonymous` has 96 of the 160 requests, where a typical "
+        "session has 4.")
+    # Ordinary sessions of a few lengths are not.
+    assert not [n for n in _notes(replay(_log(tmp_path, _base_rows(), "ok.jsonl"),
+                                         _options(**FAST)), "Sessions")]
+
+
+def test_the_same_request_some_milliseconds_apart_is_a_repeat(tmp_path):
+    """Two log sinks write each request 3 ms apart. Nothing was said, and the fleet was sized
+    for twice the load."""
+    rows = [{k: v for k, v in row.items() if k != "request_id"} for row in _base_rows(10)]
+    twice = rows + [{**row, "timestamp": row["timestamp"] + 0.003} for row in rows]
+    report = replay(_log(tmp_path, twice, "twice.jsonl"), _options(**FAST))
+    assert report.trace["traffic"]["same_as_an_earlier_request"] == 40
+    assert "40 requests are the same as an earlier one" in _notes(report, "Repeated")[0].text
+    # The same prompt sent again minutes later is a new request.
+    later = rows + [{**row, "timestamp": row["timestamp"] + 600} for row in rows]
+    report = replay(_log(tmp_path, later, "later.jsonl"), _options(**FAST))
+    assert report.trace["traffic"]["same_as_an_earlier_request"] == 0
+
+
+def test_a_text_log_of_many_short_chats_and_few_long_prompts_keeps_its_total(tmp_path):
+    """The factor was the median over requests: a hundred chats of one word, whose count is
+    mostly the chat template, set it for the long prompts, and the log was read at five times
+    its tokens, with a note that said both "add up" and "299% too high"."""
+    long_text = " ".join(f"word{k % 7}" for k in range(1500))
+    def stand_ins(text):
+        one = replay(_log(tmp_path, [_chat_row(0, text, 1)], "one.jsonl"),
+                     _options(trace_format="openai-log", **FAST))
+        return one.trace["prompt_text"]["stand_in_tokens"]
+
+    rows = [_chat_row(i, "hello", 5) for i in range(100)]
+    rows += [_chat_row(200 + i, long_text, stand_ins(long_text)) for i in range(40)]
+    report = replay(_log(tmp_path, rows, "mix.jsonl"), _options(trace_format="openai-log",
+                                                                  **FAST))
+    said = sum(row["usage"]["prompt_tokens"] for row in rows)
+    assert report.trace["traffic"]["prompt_tokens"] == pytest.approx(said, rel=0.05)
+    note = _notes(report, "Prompt text")[0].text
+    assert "too high" not in note and "too low" not in note
+
+
+def test_answers_of_zero_tokens_and_long_answers_are_said(tmp_path):
+    rows = _base_rows(10)
+    for row in rows[::3]:
+        row["num_generated_tokens"] = 0
+    report = replay(_log(tmp_path, rows, "zero.jsonl"), _options(**FAST))
+    (note,) = _notes(report, "Answer lengths")
+    assert note.warning and note.text.startswith("Answer lengths: 14 of 40 requests have an "
+                                                 "answer of 0 tokens in the log.")
+    # Short prompts with answers of 6,000 tokens are timed beyond the measured range.
+    rows = [{**row, "prompt_token_ids": row["prompt_token_ids"][:300],
+             "num_generated_tokens": 6000} for row in _base_rows(3, 1)]
+    report = replay(_log(tmp_path, rows, "long.jsonl"), _options(**FAST))
+    (note,) = _notes(report, "Outside the measured range")
+    assert note.text.startswith("Outside the measured range: with their answers, 3 of 3 "
+                                "requests (100%) reach a context longer than 1,984 tokens")
+
+
+def test_small_notes_of_the_third_review(tmp_path):
+    # Times that all end in .5 are not whole seconds, though they are counted from the first.
+    rows = [{**row, "timestamp": 1_700_000_000.5 + (i // 4)}
+            for i, row in enumerate(_base_rows(10))]
+    report = replay(_log(tmp_path, rows, "half.jsonl"), _options(**FAST))
+    assert report.trace["traffic"]["times_in_whole_seconds"] is False
+    assert "whole seconds" not in _notes(report, "Arrival times")[0].text
+    # An empty list of ids beside text: the text is the prompt, and the report says so.
+    rows = [{"timestamp": i, "prompt_token_ids": [], "prompt": "some words " * 30,
+             "num_generated_tokens": 8, "session_id": f"s{i}"} for i in range(6)]
+    report = replay(_log(tmp_path, rows, "empty.jsonl"), _options(**FAST))
+    assert report.trace["fields_read"]["the prompt"] == ["prompt"]
+    # A line that is not a request may be skipped: the note does not say it was one.
+    lines = [json.dumps(row) for row in _base_rows(3)] + ['{"header": "vllm log v1"}']
+    path = tmp_path / "header.jsonl"
+    path.write_text("\n".join(lines) + "\n")
+    (note,) = _notes(replay(path, _options(**FAST)), "Skipped records")
+    assert "If those records were requests, the log's real load is higher" in note.text
+
+
+def test_replica_counts_that_were_not_run_below_the_pick_are_said():
+    """`--replicas 1,2,4,8` called 8 "the fewest replicas meeting the SLO" where 6 met it."""
+    def report(counts, chosen):
+        points = [{"policy": "round-robin", "n_replicas": n, "meets_slo": n >= chosen,
+                   "inr_per_1k_requests": 10.0 if n >= chosen else None} for n in counts]
+        pick = next(p for p in points if p["n_replicas"] == chosen)
+        return {"recommendation": {"recommended": pick, "tied_with": []}, "points": points,
+                "targets": {"gpus_per_instance": 1}}
+
+    def gaps(counts, chosen):
+        return [n.text for n in recommendation_notes(report(counts, chosen))
+                if n.text.startswith("Replica counts")]
+
+    assert gaps([1, 2, 4, 8], 4) == ["Replica counts: 3 was not run, so a fleet smaller than 4 "
+                                     "may meet the SLO too. Run --replicas 3-4 to know."]
+    assert gaps([3, 4, 5], 3) == ["Replica counts: 1 to 2 were not run, so a fleet smaller than "
+                                  "3 may meet the SLO too. Run --replicas 1-3 to know."]
+    assert gaps([1, 2, 3, 4], 3) == [] and gaps([1, 2], 1) == []

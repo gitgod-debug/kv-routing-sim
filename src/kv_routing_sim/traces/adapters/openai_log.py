@@ -98,7 +98,12 @@ def _map(obj: dict[str, Any], index: int) -> dict[str, Any]:
         limit_name = f"body.{limit_name}" if limit_name else None
     out = usage.get("completion_tokens")
     _, rid = _first_present(obj, ("id", "request_id"))
-    sid_name, sid = _first_present(obj, ("session_id", "conversation_id", "user"))
+    sid_name, sid = _first_present(obj, ("session_id", "conversation_id"))
+    # A user, not a conversation: read only when no line of the log has a session.
+    uid_name, uid = _first_present(obj, ("user",))
+    if ids == [] and text is not None:
+        prompt_name = "messages" if isinstance(obj.get("messages"), list) else (
+            "body.messages" if isinstance(body.get("messages"), list) else "prompt")
     used = {"the time": time_name, "the prompt": prompt_name,
             "the answer's length": "usage.completion_tokens" if out is not None else limit_name,
             "the session": sid_name}
@@ -108,6 +113,8 @@ def _map(obj: dict[str, Any], index: int) -> dict[str, Any]:
         "prompt_text": text,
         "request_id": rid,
         "session_id": sid,
+        "user_id": uid,
+        "user_field": uid_name,
         "prompt_tokens": usage.get("prompt_tokens"),
         "output_tokens": out,
         "output_limit": limit,

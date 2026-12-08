@@ -25,7 +25,8 @@ _TS = ("arrival_time", "timestamp", "arrival_ts", "created", "time", "start_time
 _IDS = ("prompt_token_ids", "input_ids")
 _TEXT = ("prompt", "input")
 _RID = ("request_id", "id", "req_id")
-_SID = ("session_id", "conversation_id", "session", "user_id")  # a user last: not a conversation
+_SID = ("session_id", "conversation_id", "session")
+_UID = ("user_id",)  # a user, not a conversation: read only when no line of the log has a session
 _PTOK = ("num_prompt_tokens", "prompt_tokens", "n_prompt_tokens")
 _OTOK = ("num_generated_tokens", "output_tokens", "completion_tokens")
 _LIMIT = ("max_tokens",)  # the request's limit: it stands in for a missing count, and is counted
@@ -51,6 +52,7 @@ def _map(obj: dict[str, Any], index: int) -> dict[str, Any]:
         ids_name, ids, text = text_name, text, None
     _, rid = _first(obj, _RID)
     sid_name, sid = _first(obj, _SID)
+    uid_name, uid = _first(obj, _UID)
     _, count = _first(obj, _PTOK)
     out_name, out = _first(obj, _OTOK)
     limit_name, limit = _first(obj, _LIMIT)
@@ -60,7 +62,9 @@ def _map(obj: dict[str, Any], index: int) -> dict[str, Any]:
         out_name, out = "usage.completion_tokens", usage["completion_tokens"]
     if count is None:
         count = usage.get("prompt_tokens")
-    used = {"the time": time_name, "the prompt": ids_name if ids is not None else text_name,
+    # An empty list of ids beside a prompt's text is no prompt: the text is read.
+    ids_used = ids is not None and not (ids == [] and isinstance(text, str))
+    used = {"the time": time_name, "the prompt": ids_name if ids_used else text_name,
             "the answer's length": out_name or limit_name, "the session": sid_name}
     return {
         "arrival_ts": ts,
@@ -68,6 +72,8 @@ def _map(obj: dict[str, Any], index: int) -> dict[str, Any]:
         "prompt_text": text,
         "request_id": rid,
         "session_id": sid,
+        "user_id": uid,
+        "user_field": uid_name,
         "prompt_tokens": count,
         "output_tokens": out,
         "output_limit": limit,

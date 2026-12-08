@@ -880,13 +880,15 @@ def test_requests_that_differ_after_their_last_full_block_are_not_repeats(tmp_pa
     read = list(adapters.get("vllm-jsonl").read(_jsonl(tmp_path, rows), stats=stats))
     assert len({r.block_hashes for r in read}) == 1
     assert stats.content_facts == {"same_as_an_earlier_request": 0,
-                                   "at_a_shared_arrival_time": 30}
+                                   "at_a_shared_arrival_time": 30,
+                                   "times_in_whole_seconds": True}
     # A request that is there twice is still found.
     again = TraceStats()
     list(adapters.get("vllm-jsonl").read(_jsonl(tmp_path, rows + rows[:5], "twice.jsonl"),
                                          stats=again))
     assert again.content_facts == {"same_as_an_earlier_request": 5,
-                                   "at_a_shared_arrival_time": 30}
+                                   "at_a_shared_arrival_time": 30,
+                                   "times_in_whole_seconds": True}
 
 
 def test_a_usage_block_and_a_finer_time_are_read(tmp_path):

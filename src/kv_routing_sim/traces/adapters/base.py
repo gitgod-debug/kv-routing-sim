@@ -10,7 +10,6 @@ import datetime
 import gzip
 import json
 import math
-import statistics
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Protocol
@@ -52,6 +51,12 @@ TEXT_SCALE_RANGE = (1 / 1024, 1024.0)
 # that went wrong, must not move every prompt. Kinds of text differ by less: ids and code have
 # about twice the tokens of prose for the same characters, Chinese about three times.
 TEXT_RATIO_FAR = 4.0
+# Values that a log writes where it has no session id. They are a missing id, not one session
+# that holds every such request. Compared without spaces and in lower case.
+PLACEHOLDER_IDS = frozenset({"none", "null", "nan", "undefined", "n/a", "na", "-"})
+# Two lines with the same session, prompt and answer length this close in time are one request
+# that the log holds twice, as two log sinks write it.
+REPEAT_WITHIN_S = 1.0
 # No request has this many tokens. A larger count is 1e308 or a number of thirty digits, which a
 # log holds where a value went wrong, and it would print as hundreds of digits in a message.
 LARGEST_COUNT = 2**40
@@ -175,6 +180,21 @@ def usable_count(value: Any) -> int | None:
     except (TypeError, ValueError):
         return None
     return number if number > 0 else None
+
+
+def session_value(value: Any) -> str | None:
+    """A session or user id as the log gives it, or None where it gives none.
+
+    An empty string, NaN (which Python's json writes for a missing number) and the words of
+    `PLACEHOLDER_IDS` are a missing id. Read as an id, every request without one would be one
+    conversation.
+    """
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return None
+    text = str(value)
+    if not text.strip() or text.strip().lower() in PLACEHOLDER_IDS:
+        return None
+    return printable(text)
 
 
 def stray_times(times: list[float]) -> list[int]:
@@ -308,12 +328,8 @@ def _read_rows(
                 given = fields.get("request_id")
                 automatic = given is None or given == ""
                 request_id = f"r{index}" if automatic else printable(str(given))
-                # An empty session id is a missing one, not a session that every such line is in.
-                sid = fields.get("session_id")
-                if sid is None or (isinstance(sid, str) and not sid.strip()):
-                    session_id = None
-                else:
-                    session_id = printable(str(sid))
+                session_id = session_value(fields.get("session_id"))
+                user_id = session_value(fields.get("user_id"))
             except RECORD_ERRORS:
                 stats.skip("invalid_record")
                 continue
@@ -336,6 +352,7 @@ def _read_rows(
                      # compared within this run only.
                      "content": hash((model, tuple(token_ids))),
                      "characters": characters, "outside_ascii": outside_ascii,
+                     "user": user_id, "user_field": fields.get("user_field"),
                      "used": fields.get("used") or {}}
             rows.append((ts, request_id, automatic, hashes, prompt_tokens, output_tokens,
                          session_id, facts))
@@ -366,7 +383,17 @@ def text_scale(rows: list[tuple]) -> tuple[float, float]:
     text, ratios = _text_facts(rows)
     if not ratios:
         return 1.0, 1.0
-    typical = statistics.median(ratios)
+    # The median weighted by stand-in tokens: the ratio that half of the text has. Taken over
+    # requests, a hundred chats of one word, whose count is mostly the chat template, would set
+    # the ratio for a few long prompts that hold almost all of the tokens.
+    pairs = sorted((f["counted"] / f["stand_in"], f["stand_in"])
+                   for f in text if f["counted"] and f["stand_in"])
+    half, covered, typical = sum(w for _, w in pairs) / 2, 0, pairs[-1][0]
+    for ratio, weight in pairs:
+        covered += weight
+        if covered >= half:
+            typical = ratio
+            break
     near = [f for f in text if f["counted"] and f["stand_in"]
             and _near(f["counted"] / f["stand_in"], typical)]
     factor = sum(f["counted"] for f in near) / sum(f["stand_in"] for f in near)
@@ -433,6 +460,13 @@ def stream_jsonl(
                 "seconds, since the epoch or from any start. If the log has milliseconds, divide "
                 "them by 1,000 first")
 
+    # One field gives the sessions of the whole log. A user id stands in only where no line has
+    # a session id: taken line by line, a user would fill in for the missing session of some
+    # lines, mixed with the real sessions of the others, and nothing would say so.
+    if rows and all(row[6] is None for row in rows) and any(row[7]["user"] for row in rows):
+        rows = [(*row[:6], row[7]["user"],
+                 {**row[7], "used": {**row[7]["used"], "the session": row[7]["user_field"]}}
+                 if row[7]["user"] else row[7]) for row in rows]
     stats.skipped_lines += found.skipped_lines
     for reason, n in found.skip_reasons.items():
         stats.skip_reasons[reason] = stats.skip_reasons.get(reason, 0) + n
@@ -477,19 +511,25 @@ def stream_jsonl(
     rows.sort(key=lambda row: row[0])
     # Repeats are found by the whole prompt. Two prompts that differ only after their last full
     # block have the same block hashes, and they are not the same request.
-    seen: set[tuple] = set()
+    # A request is a repeat when an earlier line with the same session, prompt and answer length
+    # arrived at most `REPEAT_WITHIN_S` before it: two log sinks write one request some
+    # milliseconds apart.
+    last_seen: dict[tuple, float] = {}
     at_time: dict[float, int] = {}
     repeated = 0
     for row in rows:
-        same = (row[0], row[6], row[7]["content"], row[5])
-        if same in seen:
+        same = (row[6], row[7]["content"], row[5])
+        if same in last_seen and row[0] - last_seen[same] <= REPEAT_WITHIN_S:
             repeated += 1
         else:
             at_time[row[0]] = at_time.get(row[0], 0) + 1
-        seen.add(same)
+        last_seen[same] = row[0]
     stats.content_facts = {
         "same_as_an_earlier_request": repeated,
         "at_a_shared_arrival_time": sum(n for n in at_time.values() if n > 1),
+        # On the times as the log writes them: counted from the first request, times that all
+        # end in .5 would look whole.
+        "times_in_whole_seconds": all(float(row[0]).is_integer() for row in rows),
     }
     taken: dict[str, int] = {}
     for ts, request_id, automatic, hashes, prompt_tokens, output_tokens, session_id, _ in rows:

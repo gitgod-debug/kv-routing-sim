@@ -14,6 +14,7 @@ import dataclasses
 import inspect
 import math
 import shutil
+import statistics
 import tempfile
 import zlib
 from collections.abc import Callable, Iterator
@@ -484,18 +485,24 @@ def traffic_summary(trace: list[NormalizedRequest],
         seen.add(same)
     times = [r.arrival_ts for r in trace]
     shared = sum(n for n in at_time.values() if n > 1)
+    whole = all(float(t).is_integer() for t in times)
     if content_facts is not None:
         repeated = content_facts["same_as_an_earlier_request"]
         shared = content_facts["at_a_shared_arrival_time"]
+        whole = content_facts.get("times_in_whole_seconds", whole)
+    largest = max(sizes, key=lambda sid: (sizes[sid], sid), default=None)
     return {
         "sessions": len(sizes),
         "requests_without_session_id": sum(r.session_id is None for r in trace),
         "largest_session": max(sizes.values(), default=0),
+        "largest_session_id": largest,
+        "median_session": statistics.median(sizes.values()) if sizes else 0,
+        "answers_of_zero_tokens": sum(r.output_tokens == 0 for r in trace),
         "same_as_an_earlier_request": repeated,
         # A clock in whole seconds puts several requests on one time. They are replayed as one
         # burst, in the file's order. A request held twice in the log is not counted here.
         "at_a_shared_arrival_time": shared,
-        "times_in_whole_seconds": all(float(t).is_integer() for t in times),
+        "times_in_whole_seconds": whole,
         "duration_s": round(max(times) - min(times), 3),
         "prompt_tokens": sum(r.prompt_tokens for r in trace),
         "output_tokens": sum(r.output_tokens for r in trace),
@@ -706,7 +713,11 @@ def prompt_range(trace: list[NormalizedRequest], profile: str | None) -> dict[st
         return None
     lengths = [r.prompt_tokens for r in trace]
     return {"longest_measured": longest, "longest_here": max(lengths, default=0),
-            "requests": len(lengths), "requests_longer": sum(n > longest for n in lengths)}
+            "requests": len(lengths), "requests_longer": sum(n > longest for n in lengths),
+            # While it generates, a request's context grows by its answer. A long answer after a
+            # short prompt is timed beyond the measured range too.
+            "requests_longer_with_answer": sum(r.prompt_tokens + r.output_tokens > longest
+                                               for r in trace)}
 
 
 def _finite_above(value: float, least: float) -> bool:

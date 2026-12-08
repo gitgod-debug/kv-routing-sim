@@ -17,6 +17,9 @@ SLO_MARKS = {True: "yes", False: "no", None: "—"}
 AGENTX_TOKEN_SCALE = inspect.signature(agentx.read).parameters["token_scale"].default
 """The AgentX reader's default token scale, read from the reader so that the two cannot differ."""
 
+ZERO_ANSWER_SHARE = 0.01
+"""The report says so when this share of the requests or more has an answer of 0 tokens."""
+
 SHARED_TIME_SHARE = 0.1
 """The report says so when this share of the requests has an arrival time that another has too.
 
@@ -115,6 +118,9 @@ def recommendation_notes(report: dict[str, Any]) -> list[Note]:
     cheaper = _cheaper_on_a_larger_fleet(report, chosen, gpus)
     if cheaper:
         notes.append(cheaper)
+    gaps = _replica_gaps(report, chosen)
+    if gaps:
+        notes.append(gaps)
     spread = report.get("replica_spread") or {}
     firmness = (spread.get("replicas") or {}).get(chosen["policy"])
     if firmness:
@@ -126,14 +132,10 @@ def recommendation_notes(report: dict[str, Any]) -> list[Note]:
     if short:
         notes.append(short)
     prompts = report.get("prompt_range")
-    if prompts and prompts["requests_longer"]:
-        share = 100 * prompts["requests_longer"] / prompts["requests"]
-        notes.append(Note(
-            f"Outside the measured range: {prompts['requests_longer']:,} of "
-            f"{prompts['requests']:,} prompts ({share:.0f}%) are longer than "
-            f"{prompts['longest_measured']:,} tokens, the longest this profile was timed on (the "
-            f"longest here has {prompts['longest_here']:,}). Their timings are extrapolated.",
-            warning=True))
+    if prompts:
+        line = _measured_range_line(prompts)
+        if line:
+            notes.append(Note(line, warning=True))
     limit = (report.get("targets") or {}).get("tpot_p95_ms")
     points = report.get("points") or []
     if limit is not None and points and all(p.get("p95_tpot_ms") is None for p in points):
@@ -153,6 +155,44 @@ def recommendation_notes(report: dict[str, Any]) -> list[Note]:
         # A profile that is a guess, or that failed its check: the last word, in every output.
         notes.append(Note(rec["WARNING"], warning=True))
     return notes
+
+
+def _measured_range_line(prompts: dict[str, Any]) -> str | None:
+    """Say how many prompts, and how many contexts with their answers, are longer than the
+    profile was timed on."""
+    longer, total = prompts["requests_longer"], prompts["requests"]
+    grown = prompts.get("requests_longer_with_answer") or 0
+    measured = prompts["longest_measured"]
+    line = None
+    if longer:
+        line = (f"Outside the measured range: {longer:,} of {total:,} prompts "
+                f"({100 * longer / total:.0f}%) are longer than {measured:,} tokens, the longest "
+                f"this profile was timed on (the longest here has {prompts['longest_here']:,}). "
+                "Their timings are extrapolated.")
+    if grown > longer and line:
+        line += (f" With their answers, {grown:,} of {total:,} requests reach a context longer "
+                 "than that while they generate, so their time per output token is extrapolated "
+                 "too.")
+    elif grown > longer:
+        line = (f"Outside the measured range: with their answers, {grown:,} of {total:,} "
+                f"requests ({100 * grown / total:.0f}%) reach a context longer than "
+                f"{measured:,} tokens while they generate, the longest this profile was timed "
+                "on. Their time per output token is extrapolated.")
+    return line
+
+
+def _replica_gaps(report: dict[str, Any], chosen: dict[str, Any]) -> Note | None:
+    """Say when replica counts below the pick were not run: one of them may meet the SLO too."""
+    n = chosen["n_replicas"]
+    ran = sorted({p["n_replicas"] for p in report.get("points") or []})
+    below = [c for c in ran if c < n]
+    if not chosen.get("meets_slo") or n <= 1 or (below and below[-1] == n - 1):
+        return None
+    start = below[-1] + 1 if below else 1
+    return Note(
+        f"Replica counts: {start if start == n - 1 else f'{start} to {n - 1}'} "
+        f"{'was' if start == n - 1 else 'were'} not run, so a fleet smaller than {n} may meet "
+        f"the SLO too. Run --replicas {start}-{n} to know.", warning=True)
 
 
 def _cheaper_on_a_larger_fleet(report: dict[str, Any], chosen: dict[str, Any],
@@ -258,7 +298,8 @@ def _trace_warnings(report: dict[str, Any]) -> list[Note]:
             f"Skipped records: {skipped:,} of the log's records "
             f"{'was' if skipped == 1 else 'were'} not used ({reasons}). "
             f"This answer is for the {_n(read, 'request')} that {'was' if read == 1 else 'were'} "
-            "read, so the log's real load is higher than the load simulated.", warning=True))
+            "read. If those records were requests, the log's real load is higher than the load "
+            "simulated.", warning=True))
     assumed = trace.get("assumed") or {}
     limits = assumed.get("max_tokens_as_output_length")
     if limits:
@@ -276,8 +317,9 @@ def _trace_warnings(report: dict[str, Any]) -> list[Note]:
     if same:
         notes.append(Note(
             f"Repeated requests: {_n(same, 'request')} {'is' if same == 1 else 'are'} the same "
-            "as an earlier one in time, session, prompt and answer length. If the log holds the "
-            "same requests twice, the load simulated is too high.", warning=True))
+            "as an earlier one in session, prompt and answer length, within a second of it. If "
+            "the log holds the same requests twice, the load simulated is too high.",
+            warning=True))
     if renamed > same:
         # A repeated request repeats its id too. Ids beyond those are on requests that differ.
         other = renamed - same
@@ -307,6 +349,12 @@ def _trace_warnings(report: dict[str, Any]) -> list[Note]:
             "in the file's order. The real requests were spread out, so the waiting simulated "
             "can be longer than it was, and hit rates depend on the file's order. A log with "
             "finer times gives a better answer.", warning=True))
+    zero = traffic.get("answers_of_zero_tokens") or 0
+    if zero and zero >= ZERO_ANSWER_SHARE * read:
+        notes.append(Note(
+            f"Answer lengths: {zero:,} of {read:,} requests have an answer of 0 tokens in the "
+            "log. If the log writes 0 where it did not record the length, as some proxies do for "
+            "streamed answers, the load simulated is too low.", warning=True))
     text = trace.get("prompt_text")
     if text:
         notes.append(Note(_prompt_text_line(text, read), warning=True))
@@ -390,7 +438,8 @@ def _session_notes(traffic: dict[str, Any], read: int) -> list[Note]:
     if without:
         return [Note(
             f"Sessions: {without:,} of {read:,} requests have no session id. Each of them was "
-            "read as a conversation of its own.", warning=True)]
+            "read as a conversation of its own.", warning=True), *_one_large_session(traffic,
+                                                                                     read)]
     if named == 1 and read > 1:
         return [Note(
             f"Sessions: all {read:,} requests have the same session id, so the log was read as "
@@ -403,7 +452,29 @@ def _session_notes(traffic: dict[str, Any], read: int) -> list[Note]:
             "conversation here has a second request. `session-sticky` then routes like "
             "`least-loaded`. If that field is a request id and not a conversation, this answer "
             "says nothing about keeping a conversation on one replica.", warning=True)]
-    return []
+    return _one_large_session(traffic, read)
+
+
+def _one_large_session(traffic: dict[str, Any], read: int) -> list[Note]:
+    """Warn when one session id holds a tenth of the log and ten times a typical session.
+
+    A log that writes a word such as "anonymous" or "default" where it has no session gives
+    such a session, and `session-sticky` then sends all of it to one replica.
+    """
+    largest, typical = traffic.get("largest_session") or 0, traffic.get("median_session") or 0
+    if not (traffic.get("sessions", 0) > 1 and largest >= SESSION_SHARE * read
+            and largest >= SESSION_FACTOR * max(typical, 1)):
+        return []
+    return [Note(
+        f"Sessions: the session id `{traffic.get('largest_session_id')}` has {largest:,} of the "
+        f"{read:,} requests, where a typical session has {typical:g}. If it stands for no "
+        "session, as a placeholder such as `anonymous` does, those requests are not one "
+        "conversation, and `session-sticky` sends all of them to one replica.", warning=True)]
+
+
+SESSION_SHARE = 0.1
+SESSION_FACTOR = 10
+"""One session this large against the log and against a typical session is said."""
 
 
 TEXT_KINDS_APART = 1.5
@@ -426,10 +497,13 @@ def _prompt_text_line(text: dict[str, Any], read: int) -> str:
                     >= OTHER_SCRIPT_SHARE * characters)
     counted = text.get("requests_with_a_token_count") or 0
     if counted:
+        got, said = text.get("prompt_tokens_read"), text.get("log_prompt_tokens")
+        adds_up = bool(got and said and abs(got - said) <= TEXT_TOTAL_OFF * said)
         if scale != 1:
             line += (f" The log's own token counts are {scale:.2f} times the stand-ins, so each "
-                     f"stand-in was counted as {scale:.2f} tokens and the prompt lengths add up "
-                     "to the log's own total.")
+                     f"stand-in was counted as {scale:.2f} tokens"
+                     + (" and the prompt lengths add up to the log's own total." if adds_up
+                        else "."))
         low, high = text.get("count_per_stand_in_low"), text.get("count_per_stand_in_high")
         if low and high and high / low > TEXT_KINDS_APART:
             line += (f" The counts of single requests lie between {low:.2f} and {high:.2f} "
@@ -443,8 +517,7 @@ def _prompt_text_line(text: dict[str, Any], read: int) -> str:
             line += (f" {_n(far, 'request')} {'has' if far == 1 else 'have'} a count that is "
                      "more than four times or less than a quarter of what the others give for "
                      "such a text. Their counts were not used for the factor.")
-        got, said = text.get("prompt_tokens_read"), text.get("log_prompt_tokens")
-        if got and said and abs(got - said) > TEXT_TOTAL_OFF * said:
+        if got and said and not adds_up:
             line += (f" As read, the prompts with a count add up to {got:,} tokens, and the "
                      f"log's counts to {said:,}: the load simulated is "
                      f"{100 * abs(got - said) / said:.0f}% too "
