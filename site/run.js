@@ -384,7 +384,8 @@
       const price = settings.gpu_price_per_hour_usd ?? cost.price_per_hour_usd;
       costs += `, for a GPU at $${price} an hour and ₹${cost.usd_to_inr} a dollar`;
     }
-    return `Target: ${parts.join(" and ")}${each}. ${costs}.`;
+    // The notes under the answer come from the package and call the target the SLO.
+    return `Target (SLO): ${parts.join(" and ")}${each}. ${costs}.`;
   }
 
   function summaryTable(points, chosen, swept, tied) {

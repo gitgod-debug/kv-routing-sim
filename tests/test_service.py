@@ -1031,7 +1031,8 @@ def test_several_models_a_user_field_and_follow_ups_are_said(tmp_path):
     report = replay(_log(tmp_path, users, "users.jsonl"), _options(**FAST))
     assert any("the session id was read from `user_id`" in n.text
                for n in _notes(report, "Sessions"))
-    # The cache model keeps prompts and not answers: said where a session has a follow-up.
+    # The cache model holds answers but cannot match them later: said where a session has a
+    # follow-up.
     assert _notes(report, "Answers") and not _notes(report, "Answers")[0].warning
     alone = [_row(i, session=f"s{i}") for i in range(12)]
     assert not _notes(replay(_log(tmp_path, alone, "alone.jsonl"), _options(**FAST)), "Answers")

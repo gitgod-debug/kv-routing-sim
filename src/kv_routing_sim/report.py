@@ -99,9 +99,9 @@ def recommendation_notes(report: dict[str, Any]) -> list[Note]:
             notes.append(Note(f"tied on instances with: {tied} (they meet the SLO on the same "
                               "number of instances, so the bill is the same)"))
         else:
-            notes.append(Note(f"tied on replicas with: {tied} (the same fleet costs the same: "
-                              "the rupee gap between these only counts how many requests each "
-                              "kept within the SLO)"))
+            notes.append(Note(f"tied on replicas with: {tied} (the same fleet costs the same per "
+                              "hour: the small rupee gap between these comes from each run, how "
+                              "many requests met the SLO and how long the run took to finish)"))
     # A cost difference only means something between two configurations that both meet the SLO.
     baseline = rec.get("baseline") or {}
     if (rec.get("inr_delta_pct_vs_baseline") is not None and chosen.get("meets_slo")
@@ -367,10 +367,11 @@ def _trace_warnings(report: dict[str, Any]) -> list[Note]:
             warning=True))
     if (traffic.get("largest_session") or 0) > 1:
         notes.append(Note(
-            "Answers: the cache model keeps prompts. A real engine also keeps the answer it "
-            "generated, so a follow-up that holds that answer finds more in the cache there. "
-            "For conversations the hit rates here are on the low side, most of all for a policy "
-            "that keeps a session on one replica."))
+            "Answers: the cache model holds the blocks of each answer, as vLLM does, but a log "
+            "gives the answer's length, not its tokens. So a follow-up that repeats an answer "
+            "cannot match those blocks here, while a real engine can. For conversations the hit "
+            "rates here are on the low side, most of all for a policy that keeps a session on "
+            "one replica."))
     return notes
 
 
@@ -381,7 +382,8 @@ def _n(count: int, one: str) -> str:
 
 def _span(seconds: float) -> str:
     """A length of time in the unit a reader would use for it."""
-    for limit, unit, name in ((120, 1, "s"), (7200, 60, "minutes"), (172_800, 3600, "hours"),
+    # Seconds up to ten minutes: "4.0 minutes" for 243 s and a rate from 243 s do not divide.
+    for limit, unit, name in ((600, 1, "s"), (7200, 60, "minutes"), (172_800, 3600, "hours"),
                               (2 * 31_557_600, 86_400, "days")):
         if seconds < limit:
             if unit != 1:
