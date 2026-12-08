@@ -189,7 +189,7 @@ the validity table uses. Numbers from other people's papers carry their citation
 
 [![The in-browser runner: choose traffic, a GPU and a latency target, run it, and read the recommended routing policy and replica count](figures/demo-run.gif)](https://gitgod-debug.github.io/kv-routing-sim/run.html)
 
-## Status and known limits (2026-11-28)
+## Status and known limits (2026-12-09)
 
 **Known limits.** Replica counts are T4 figures on generated traffic. Another calibration of the
 same GPU type usually gives a count within one of them. This is true in 86 of the 91 cells where
@@ -931,7 +931,7 @@ calibration of the same GPU can differ. Then it prints how far the p95 latencies
 At the edge: with timings 5% slower this configuration no longer meets the SLO on every seed (p95 TTFT 643.7 to 707.9 ms (×1.10); p95 time per token 93.4 to 99.7 ms (×1.07); these are means over the seeds). Two calibrations of the same GPU differ by that much: allow one replica more.
 ```
 
-The example above ends with this line. When there is room to spare, it reads "Not at the edge",
+The quickstart above prints this line. When there is room to spare, it reads "Not at the edge",
 and the p95s move by about the same 5%. If a p95 moves by more than 1.5×, it reads "At the knee".
 That means the fleet is close to saturation, and there the simulator's own latencies were 1.5–1.7×
 off on a live GPU (T1). `--no-edge-check` skips this check.
