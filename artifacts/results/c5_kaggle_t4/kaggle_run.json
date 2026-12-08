@@ -1,0 +1,18 @@
+{
+ "kernel": "kvsim-c5-calibrate-t4",
+ "status": "KernelWorkerStatus.COMPLETE",
+ "failure_message": "",
+ "notebook": "notebooks/c5_calibrate_0_2_1_t4.ipynb",
+ "accelerator": "NvidiaTeslaT4",
+ "files": [
+  "c5_results.zip",
+  "c5.json",
+  "calibrate_stderr.txt",
+  "calibrate_stdout.txt",
+  "calibrated_profile.json",
+  "kv_routing_sim-0.2.1-py3-none-any.whl",
+  "server_c1.log",
+  "kvsim-c5-calibrate-t4.log",
+  "notebook_stdout.txt"
+ ]
+}
