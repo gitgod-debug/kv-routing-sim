@@ -204,6 +204,12 @@ The method set for this project asks for five seeds, and a paired interval on
 every row that compares a policy with the baseline. The test behind half of the old headline was
 decided inside that margin, so that half is "not settled" below.
 
+**Release 0.2.2 corrects three sentences of the report.** No number changed. The note on answers
+now says that the cache model holds the blocks of each answer, as vLLM does, but cannot match
+them later, because a log gives the answer's length, not its tokens. The note on a tie says that
+the small rupee gap comes from how many requests met the target and from how long each run took.
+A span under ten minutes is given in seconds, so that the span and the rate agree.
+
 **Release 0.2.1 fixes how the tool reads what you give it.** No stored result changed, and the
 engine is that of 0.2.0. A third review, made from the installed package, found inputs that gave a
 wrong answer without a warning: a text log with token counts, a log without session ids, and
