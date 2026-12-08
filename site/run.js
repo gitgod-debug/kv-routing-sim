@@ -13,7 +13,7 @@
     { name: "radix-affinity", label: "pure prefix-affinity", standard: true },
     { name: "radix-affinity-balanced", label: "prefix-affinity, load weight 1", standard: true },
     { name: "session-sticky", label: "session-sticky", standard: true },
-    { name: "radix-affinity-balanced@16", label: "balanced prefix-affinity (load weight 16)",
+    { name: "radix-affinity-balanced@16", label: "balanced prefix-affinity (load\u00a0weight\u00a016)",
       standard: false },
     { name: "lmetric", label: "LMetric, ported", standard: false },
     { name: "smetric-local", label: "SMetric's session rule, ported", standard: false },
@@ -102,8 +102,9 @@
       if (!whole(t.sessions, 1)) return "Sessions must be a whole number of at least 1.";
       if (!whole(t.turns, 1)) return "Turns per session must be a whole number of at least 1.";
       if (t.sessions * t.turns > MAX_REQUESTS) {
-        return `This page runs at most ${MAX_REQUESTS.toLocaleString()} requests (sessions × turns). ` +
-          "For more, install the package and use the command line.";
+        return `You asked for ${(t.sessions * t.turns).toLocaleString()} requests ` +
+          `(${t.sessions.toLocaleString()} sessions × ${t.turns.toLocaleString()} turns). This page runs at most ` +
+          `${MAX_REQUESTS.toLocaleString()}. For more, install the package and use the command line.`;
       }
       if (!is(t.rate) || t.rate <= 0) return "New sessions per second must be a number above 0.";
       if (!is(t.sharing) || t.sharing < 0 || t.sharing > 0.95) {
@@ -305,7 +306,7 @@
     $("results").hidden = false;
 
     // Policies that hold the target on the same replica count as the package's pick. The same
-    // fleet costs the same to run, so a tie names them all and no winner. The pick is the cheapest.
+    // fleet costs the same per hour, so a tie names them all and no winner. The pick is the cheapest.
     const tied = new Set(chosen && chosen.meets_slo ? rec.tied_with || [] : []);
     if (tied.size) {
       const names = [...new Set(report.points.map((p) => p.policy))]
@@ -314,9 +315,9 @@
       $("answer").innerHTML = `<strong>${replicas(chosen.n_replicas)}</strong> ` +
         `${chosen.n_replicas === 1 ? "is" : "are"} enough, with any of these policies: ` +
         `${names.join(" · ")}. The cheapest costs ${rupees(chosen.inr_per_1k_requests)} per 1,000 ` +
-        `requests that met the target. The same fleet costs the same to run: the rupee gap ` +
-        `between them only counts how many requests each kept within the target. The table ` +
-        `shows how they differ in latency and hit rate.`;
+        `requests that met the target. The same fleet costs the same per hour. The small rupee ` +
+        `gap between them comes from each run: how many requests met the target and how long ` +
+        `the run took to finish. The table shows how they differ in latency and hit rate.`;
     } else if (chosen && chosen.meets_slo) {
       // With a per-token limit, that limit is part of the answer, so the banner shows both.
       const perToken = settings.tpot_slo_ms > 0 ? `, p95 per token ${milliseconds(chosen.p95_tpot_ms)}` : "";
@@ -337,6 +338,8 @@
     }
 
     let info = result.notes.filter((n) => !n.warning).map((n) => n.text);
+    // The fields of a log matter when it is the user's. Generated traffic has the page's own.
+    if (settings.traffic.source === "generate") info = info.filter((text) => !text.startsWith("Fields read"));
     if (tied.size) {
       // The banner states the tie. The package's other notes are about its pick.
       // A cost gap to round-robin says as little when round-robin is one of the tied.
@@ -374,7 +377,7 @@
     // A configuration holds only if every seed holds, while the tables show means over the seeds.
     const each = settings.seeds > 1
       ? `, in each of the ${settings.seeds} seeds. The values shown are means over the seeds, so a ` +
-        "value at the limit can still miss"
+        "mean under the limit can still miss"
       : "";
     let costs = "Costs are rupees per 1,000 requests that met the target";
     if (cost) {

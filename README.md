@@ -385,11 +385,12 @@ release that derives those results again.
 - Text prompts stay approximate. With token ids the prompts are read exactly. A text log that
   holds two kinds of text gets one factor: the total is the log's own, and single prompts are
   off by what the report states.
-- The cache model keeps prompts, not answers. A live engine also keeps the answer it generated,
-  so a follow-up that holds that answer finds more in the cache there. For the conversations of
-  your own log the hit rates here are on the low side, most of all for `session-sticky`, and
-  the report says so. The live checks of this project sent follow-ups with made-up answers, so
-  they did not test this.
+- The cache model holds the blocks of every answer, as vLLM does: they take space and push out
+  other blocks. But a log gives an answer's length, not its tokens, so a later prompt that
+  repeats the answer cannot match those blocks here. A live engine does match them. For the
+  conversations of your own log the hit rates here are on the low side, most of all for
+  `session-sticky`, and the report says so. The live checks of this project sent follow-ups
+  with made-up answers, so they did not test this.
 
 </details>
 
@@ -764,9 +765,10 @@ requests are far from that factor, as in a log that holds prose and ids. Tool
 definitions and tool calls are read as part of the prompt. If you can, use a log with token ids
 or block hashes.
 
-A second caution: the cache model keeps prompts, not the answers that the engine generated. A
-live engine has those too, so a follow-up that holds the earlier answer finds more in its cache.
-For conversations the hit rates here are on the low side.
+A second caution: the cache model holds the blocks of each answer, but a log gives the answer's
+length, not its tokens. So a follow-up that repeats the earlier answer cannot match those blocks
+here, while a live engine finds them in its cache. For conversations the hit rates here are on the
+low side.
 
 **What your own log needs.** `kvsim replay` reads one request per line. For a vLLM-style log
 (`--format-in vllm-jsonl`, the default), each line is a JSON object with these fields:
