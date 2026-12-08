@@ -145,5 +145,5 @@ def test_a_missing_module_is_named_before_any_step_runs(monkeypatch, capsys):
         patch.setattr(rep, "tracked_files", lambda: pytest.fail("copied before the check"))
         assert rep.main() == 2
     err = capsys.readouterr().err
-    assert "numpy is not installed here, and 3 of these 18 steps need it" in err
+    assert "numpy is not installed here, and 3 of these 19 steps need it" in err
     assert 'pip install -e ".[analysis]"' in err

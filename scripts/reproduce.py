@@ -84,6 +84,7 @@ STEPS = (
          note="the stored grid's config holds the folder the repository sat in when it ran; "
               "paths into the repository are compared from its root."),
     Step("per-token timing on a real GPU (C4)", ("scripts/c4_analyze.py",)),
+    Step("the calibration command of 0.2.1 on a real GPU (C5)", ("scripts/c5_analyze.py",)),
     Step("per-token latency on five held-out runs (T1)", ("scripts/t1_itl_check.py",)),
     Step("the two-part target, from its stored grids (T2)", ("scripts/t2_analyze.py",)),
     Step("GPU counts across three calibrations, from their stored grids",

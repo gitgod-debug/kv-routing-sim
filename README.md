@@ -95,7 +95,7 @@ before it ran, as S1: [the report](artifacts/results/session_cost/report.md), ma
 ## Every registered test, and what happened
 
 Each prediction was committed before its test ran.
-Of 24 rows, 12 held (H4 only in an amended form), 6 failed, and 6 held in part or are not settled.
+Of 25 rows, 13 held (H4 only in an amended form), 6 failed, and 6 held in part or are not settled.
 
 | Test | Predicted | Outcome |
 |---|---|---|
@@ -123,10 +123,11 @@ Of 24 rows, 12 held (H4 only in an amended form), 6 failed, and 6 held in part o
 | **D1** | on a trace ten times as long, with a warm-up cut, the session cost table's cell keeps its order: session-sticky needs the fewest GPUs (4 to 6), round-robin 6 to 8, least-loaded and balanced prefix-affinity more than round-robin | ✅ held: 6, 8, 12 and 9 GPUs, where the table's trace of 800 requests gives 5, 7, 10 and 10 |
 | **D2** | at targets of 1 s and 4 s session-sticky still needs the fewest GPUs, and from 2 s to 4 s no count falls by more than 2 | ⛔ failed: session-sticky needs the fewest at both targets, but least-loaded falls from 10 GPUs to 6 and balanced prefix-affinity from 10 to 5. The 2 s target is near the edge for those two |
 | **D3** | least-loaded needs more GPUs than round-robin because it sends a session's next request away from the replica that holds its history | ⛔ failed: at 8 to 10 GPUs least-loaded returns as often as round-robin or more, and computes no more prompt tokens. At 7 GPUs round-robin meets the target on all 20 seeds and least-loaded on none. Why is still open |
+| **C5** | `kvsim calibrate` of release 0.2.1, with its new guards, passes a healthy vLLM on a T4: calibrated, exact check, capacity read, every decode cell timed on all its requests | ✅ held: 48 of 48 requests exact, all 45 decode cells timed on all their requests, no guard stopped the run |
 
 ## If you have five minutes
 
-1. [Every registered test, and what happened](#every-registered-test-and-what-happened): 24 rows. 6 failed, and 6 held only in part.
+1. [Every registered test, and what happened](#every-registered-test-and-what-happened): 25 rows. 6 failed, and 6 held only in part.
 2. [The calibration report](artifacts/results/phase3_kaggle_t4/calibration_report.md): the prediction against the measurement, request by request, with the residual explained.
 3. [The finding, as a replication](#the-finding), next to the work that came first ([related work](#related-work-and-what-is-claimed)).
 4. [What one agent session costs](artifacts/results/session_cost/report.md) under each routing policy.
@@ -147,6 +148,7 @@ Of 24 rows, 12 held (H4 only in an amended form), 6 failed, and 6 held in part o
 | The same hit rates with the engine fixed in 0.2.0 (post hoc) | within 1.6% | [`registered_predictions.json`](artifacts/results/engine_0_2_0/registered_predictions.json) | `scripts/registered_predictions_again.py` | `145e0a9` |
 | Latency on those two replicas, first timing model | 5–222× off | [`analysis.json`](artifacts/results/phase6_kaggle_t4/analysis.json) | `scripts/phase6_analyze.py` | `a025690` |
 | The calibration command's cache check (C1) | 48 of 48 requests | [`c1.json`](artifacts/results/c1_kaggle_t4/c1.json) | `notebooks/c1_calibrate_t4.ipynb` | `a025690` |
+| The calibration command of 0.2.1 on a real T4 (C5) | 48 of 48 requests, 45 of 45 decode cells | [`calibrated_profile.json`](artifacts/results/c5_kaggle_t4/calibrated_profile.json) | `notebooks/c5_calibrate_0_2_1_t4.ipynb` | `71dccff` |
 | Timing: three predictions (C2) | 1.92×, 1.00×, within 1.41× | [`analysis.json`](artifacts/results/c2_kaggle_t4/analysis.json) | `scripts/c2_analyze.py` | `27b8958` |
 | p95 time to first token on traffic the fit never saw | within 1.41× | [`analysis.json`](artifacts/results/c2_kaggle_t4/analysis.json) | `scripts/c2_analyze.py` | `27b8958` |
 | One p95 time to first token at the knee, on a second calibration (C3) | 4.17× off | [`analysis.json`](artifacts/results/c3_kaggle_t4/analysis.json) | `scripts/c3_analyze.py` | `fd7ec58` |
@@ -531,7 +533,7 @@ Each question has its answer with a number, and the place where that answer stop
 | 7 | Rupees per what, and over what time? | Per agent session in the cost table near the top. Per 1,000 requests that met the target on the demo page and in `kvsim replay`. Both for a T4 at $0.526 an hour and ₹95.87 a dollar, cited and dated in `configs/cost_model.yaml` | Counted over the whole run of a short trace. A service that ran all day would pay about a quarter less |
 | 8 | Real traffic? | Three public traces, each test registered before it ran. One of them (AgentX, 739 coding-agent sessions) was also replayed whole, at its recorded size. The cache model served exactly what the raw file allows. With 1 Mi tokens of cache per replica, round-robin computed 46.64% of the prompt tokens again, and session-sticky 1.32% (L1) | The time-based tests ran on traces scaled down 16 to 64 times. R1 failed twice, R2 could not be tested on the checked timing model, and R3 held in 2 of 4 rules. The full-size replay has no timing, because no GPU here was timed on prompts that long |
 | 9 | What breaks first at 100×? | Memory for block hashes: 537 MiB for 80,000 requests, before the simulation starts | Whether many real replicas stay matched cannot be answered on a CPU. Two live replicas are the most that was measured |
-| 10 | Can I rebuild your tables myself? | `python scripts/reproduce.py`: twenty-two steps, about 16 minutes on a laptop. Every file a step writes is compared with the committed one | It runs the analysis of each GPU run again, on the raw files stored here. It cannot repeat a GPU measurement. Not covered yet: the first two sweeps, H6, the scale test, the real-trace runs, and the stored grids that some analyses start from |
+| 10 | Can I rebuild your tables myself? | `python scripts/reproduce.py`: twenty-three steps, about 16 minutes on a laptop. Every file a step writes is compared with the committed one | It runs the analysis of each GPU run again, on the raw files stored here. It cannot repeat a GPU measurement. Not covered yet: the first two sweeps, H6, the scale test, the real-trace runs, and the stored grids that some analyses start from |
 
 </details>
 
@@ -863,7 +865,7 @@ contradict it. `--api-key` (or `VLLM_API_KEY`) is sent to an engine that wants o
 engine runs in its development mode, the command empties its prefix cache before the check, and
 says so.
 
-**Tested on a real T4 in three registered tests: C1, C3 and C4. C4 is described further down.**
+**Tested on a real T4 in four registered tests: C1, C3, C4 and C5. C4 is described further down.**
 - **C1:** its cache check was exact for the cached tokens of all 48 requests (9,840 of 13,776
   tokens). It read the engine's 1,537 blocks correctly, in 48 seconds
   ([report](artifacts/results/c1_kaggle_t4/report.md)). That version fitted a straight line with
@@ -878,6 +880,13 @@ says so.
   C2 fitted five days earlier, on another software image, predicted the same traffic within
   1.38×, from numbers written down before the run
   ([report](artifacts/results/c3_kaggle_t4/report.md)).
+- **C5 (2026-12-08):** the command of release 0.2.1, with the guards that three reviews added
+  (a stream held back, a cell whose requests never decode together, other traffic, the network
+  round trip, the prefill fit). On a healthy T4 none of them stopped the run. The check was exact
+  for all 48 requests, it read the engine's 1,543 blocks, it timed every one of the 45 decode
+  cells on all its requests, and it measured a network round trip of 0.9 ms. The report sets its
+  fitted timings beside the shipped profile's
+  ([report](artifacts/results/c5_kaggle_t4/report.md)).
 
 **Near saturation, one fit is not enough.** A second run on the same engine, 25 minutes later,
 gave coefficients 3–5% different. For the one workload at the knee of the load curve, that put a
@@ -1046,7 +1055,7 @@ with round-robin and with balanced prefix-affinity.
 ## Reproducibility
 
 **One command checks it.** `python scripts/reproduce.py` copies the files of the repository to a
-temporary folder and runs twenty-two steps there. It compares every file a step writes with the
+temporary folder and runs twenty-three steps there. It compares every file a step writes with the
 committed one. The steps cover the analysis of each GPU run (from the raw files it left here), the
 grid behind the finding, the session cost table, the three headline checks, the analyses made
 after results were seen, and the evidence ledger. It needs a clone of this repository and numpy

@@ -119,6 +119,14 @@ ROWS = [
     Row("The calibration command's cache check (C1)", "48 of 48 requests",
         f"{RESULTS}/c1_kaggle_t4/c1.json", "notebooks/c1_calibrate_t4.ipynb",
         lambda d: f"{d['cached_tokens_equal']} of {d['cached_tokens_compared']} requests"),
+    Row("The calibration command of 0.2.1 on a real T4 (C5)",
+        "48 of 48 requests, 45 of 45 decode cells",
+        f"{RESULTS}/c5_kaggle_t4/calibrated_profile.json", "notebooks/c5_calibrate_0_2_1_t4.ipynb",
+        lambda d: "{} of {} requests, {} of {} decode cells".format(
+            d["_source"]["check"]["cached_tokens_equal"],
+            d["_source"]["check"]["cached_tokens_compared"],
+            sum(c["requests_timed"] == c["batch"] for c in d["_source"]["decode_cells"]),
+            len(d["_source"]["decode_cells"]))),
     Row("Timing: three predictions (C2)", "1.92×, 1.00×, within 1.41×",
         f"{RESULTS}/c2_kaggle_t4/analysis.json", "scripts/c2_analyze.py",
         lambda d: (f"{d['c2a']['ratio']:.2f}×, {d['c2b']['median_ratio']:.2f}×, "
