@@ -1,0 +1,56 @@
+# C5 — `kvsim calibrate` of release 0.2.1 on a real GPU. Registered before it runs.
+#
+# Release 0.2.1 added guards to `kvsim calibrate`, each tested only against scripted and mock
+# engines: a stream held back by a proxy, requests of a decode cell that never decode all at once,
+# token counters against tokens sent, a gate on the prefill fit, cold prompts found cached, the
+# network round trip taken off the time to first token, and a decode cell timed only while all its
+# requests decode. C5 asks whether a healthy vLLM on a T4 passes all of them, and whether the
+# result is still C1's. It is C1's run again with the 0.2.1 wheel: the same engine, flags, seed and
+# check, so the registered cache prediction is C1's, recomputed from this file.
+#
+# `scripts/c5_prepare.py` builds notebooks/c5_calibrate_0_2_1_t4.ipynb from this file, with the
+# package's wheel embedded (built from a clean tree), and writes the prediction to
+# artifacts/results/c5_prereg/prediction.json. Run it with
+#   python scripts/kaggle_run.py notebooks/c5_calibrate_0_2_1_t4.ipynb \
+#       --slug kvsim-c5-calibrate-t4 --out artifacts/results/c5_kaggle_t4_raw
+
+schema_version: 1
+phase3_profile: configs/profiles/t4-qwen3-4b-vllm0.30.0.json
+
+# C1's engine and flags. max_num_batched_tokens 8,192 is below the default plan's largest decode
+# cell (16 requests of 1,024 tokens), so the engine reads that cell's prompts over two steps: the
+# new timing of a decode cell meets the case it was written for.
+engine:
+  model: Qwen/Qwen3-4B
+  vllm: "0.30.0"
+  block_size: 16
+  max_model_len: 2048
+  max_num_seqs: 256
+  max_num_batched_tokens: 8192
+  gpu_memory_utilization: 0.85
+
+calibrate:
+  seed: 0
+  check_sessions: 16
+  check_turns: 3
+  token_range: [1000, 30000]
+  max_error: 0.05
+
+# ── The decision rules, fixed before the run. C5 holds only if all three hold. ─────────────────
+rules:
+  c5a: >-
+    kvsim calibrate exits 0 and marks the profile calibrated: no guard of 0.2.1 stops a healthy
+    engine, the check's hit-rate error is at most max_error, and every check request's
+    cached-token count equals the model's (C1a again).
+  c5b: >-
+    the KV capacity it reads from the engine equals the engine log's
+    "GPU KV cache size: T tokens" divided by block_size (C1b again).
+  c5c: >-
+    every decode cell is timed on all its requests (requests_timed equals the batch in every
+    cell), and the network round trip it measures is under 10 ms: the engine is on the same
+    machine, so nearly nothing is taken off the time to first token.
+
+# Reported, not tested.
+reported:
+  - the fitted timings against C1's profile (artifacts/results/c1_kaggle_t4/calibrated_profile.json)
+  - the measured network round trip, the stream figures of every decode cell, and the wall-clock time
