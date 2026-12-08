@@ -95,3 +95,22 @@ def test_the_registered_cell_and_sizes_are_the_ones_the_readme_names():
     assert CFG["d1"] == {"sessions": 2000, "warmup_requests": 800, "prediction": "holds"}
     assert CFG["d2"]["targets_ms"] == [1000, 4000]
     assert CFG["d3"]["seeds"] == 20 and CFG["d3"]["replicas"] == list(range(5, 13))
+
+
+
+def test_the_stored_results_give_the_verdicts_the_readme_states():
+    """The rules above, applied again to the stored numbers, give the stored verdicts: D1 holds,
+    D2 and D3 fail. A change to a rule after the run would show here."""
+    import json
+
+    stored = json.loads((REPO / "artifacts" / "results" / "headline_checks"
+                         / "headline_checks.json").read_text(encoding="utf-8"))
+    assert stored["git_dirty"] is False
+    d1 = checks.decide_d1(stored["d1"]["counts"]["long_after_warmup"])
+    d2 = checks.decide_d2(stored["d2"]["counts"], CFG, stored["not_met"])
+    d3 = checks.decide_d3(stored["d3"]["rows"], CFG["target_ms"])
+    assert (d1["holds"], d2["holds"], d3["holds"]) == (True, False, False)
+    assert d1 == stored["d1"]["decision"] and d2 == stored["d2"]["decision"]
+    assert d3 == stored["d3"]["decision"]
+    assert d2["a_no_policy_needs_fewer_than_sticky"]
+    assert d3["c_round_robin_holds_on_more_seeds_at_7"]

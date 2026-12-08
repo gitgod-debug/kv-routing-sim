@@ -45,8 +45,8 @@ This page is long, so most sections are folded. A line with a small triangle ope
 | **Replicas** | live: 1 and 2. Simulated: 1 to 16, and to 32 under the two-part target | a measured fleet. Above two replicas, every count comes from the simulator |
 | **Block size and cache** | blocks of 16 tokens. 1,537 blocks on a T4, and 512 in the exactness test | valid for another block size or cache size without a new run |
 | **Trace block size** | vLLM caches blocks of 16 tokens. Each public trace hashes blocks of its own size: 64 tokens in AgentX, 512 in Mooncake and 16 in Bailian. Scaled down to fit a T4, one simulator block stands for 1,024 real tokens of AgentX, 512 of Mooncake and 256 of Bailian. The run of the whole AgentX trace (L1) keeps its 64 | the full reuse in those traces. Reuse finer than one block is not seen, so hits on a partly shared prefix are under-counted. Coarse blocks make reuse look smaller than it is, not larger |
-| **Traffic** | for the exactness test, one generated trace of 120 requests (40 sessions of 3 turns, prompts of 383 to 583 tokens), sent one at a time. For the finding, generated agent sessions of 4 turns and about 1,700 prompt tokens: 200 sessions (800 requests) at each grid point, measured from the first request with no warm-up cut. Three public traces, scaled down 16 to 64 times to fit a T4. One of them, AgentX, was also replayed whole at its recorded size, without timing (L1) | production traffic at its real size, a steady state (at 2 sessions a second a grid point is 100 s of arrivals, and its p95 is the 40th-slowest of 800 requests), sessions of unequal length, or an exact answer for requests that overlap |
-| **Latency target** | p95 time to first token at most 2,000 ms, in every test. Where a test says "both targets", also p95 time per output token at most 100 ms. No other target was tried | a result for another target. On this T4 one cold prompt of 1,700 tokens takes about 1.6 s, so a short queue already breaks the first target, and the GPU counts depend on it |
+| **Traffic** | for the exactness test, one generated trace of 120 requests (40 sessions of 3 turns, prompts of 383 to 583 tokens), sent one at a time. For the finding, generated agent sessions of 4 turns and about 1,700 prompt tokens: 200 sessions (800 requests) at each grid point, measured from the first request with no warm-up cut. On a trace ten times as long with a warm-up cut, the counts of the session cost table's cell move by one or two GPUs and keep their order (D1). Three public traces, scaled down 16 to 64 times to fit a T4. One of them, AgentX, was also replayed whole at its recorded size, without timing (L1) | production traffic at its real size, a steady state (at 2 sessions a second a grid point is 100 s of arrivals, and its p95 is the 40th-slowest of 800 requests), sessions of unequal length, or an exact answer for requests that overlap |
+| **Latency target** | p95 time to first token at most 2,000 ms, in every test. Where a test says "both targets", also p95 time per output token at most 100 ms. D2 tried 1 s and 4 s on one cell: session-sticky still needs the fewest GPUs, but least-loaded and balanced prefix-affinity need 4 and 5 fewer at 4 s than at 2 s | a result for another target. On this T4 one cold prompt of 1,700 tokens takes about 1.6 s, so a short queue already breaks the first target, and the GPU counts depend on it |
 
 ## What one agent session costs, by routing policy
 
@@ -95,7 +95,7 @@ before it ran, as S1: [the report](artifacts/results/session_cost/report.md), ma
 ## Every registered test, and what happened
 
 Each prediction was committed before its test ran.
-Of 21 rows, 11 held (H4 only in an amended form), 4 failed, and 6 held in part or are not settled.
+Of 24 rows, 12 held (H4 only in an amended form), 6 failed, and 6 held in part or are not settled.
 
 | Test | Predicted | Outcome |
 |---|---|---|
@@ -120,10 +120,13 @@ Of 21 rows, 11 held (H4 only in an amended form), 4 failed, and 6 held in part o
 | **S1** | three predictions for the session cost table above (the table uses grid cells that had already been read) | ✅ held at the registered cell. One of its rules fails in 5 of the 83 cells outside it |
 | **V1** | the cache model, unchanged, is exact on vLLM 0.34.0 too, on the same test | ✅ held: every counter and the cached tokens of all 120 requests, three runs each, with 1-token and with 64-token answers |
 | **L1** | on the whole AgentX trace at its recorded size: the cache model serves exactly what the raw file allows, round-robin re-prefills at least 4× what session-sticky does, and pure prefix-affinity ties session-sticky | ✅ held: 53,967 of 53,967 requests exact, 35× to 993×, within 0.02 points. No timing |
+| **D1** | on a trace ten times as long, with a warm-up cut, the session cost table's cell keeps its order: session-sticky needs the fewest GPUs (4 to 6), round-robin 6 to 8, least-loaded and balanced prefix-affinity more than round-robin | ✅ held: 6, 8, 12 and 9 GPUs, where the table's trace of 800 requests gives 5, 7, 10 and 10 |
+| **D2** | at targets of 1 s and 4 s session-sticky still needs the fewest GPUs, and from 2 s to 4 s no count falls by more than 2 | ⛔ failed: session-sticky needs the fewest at both targets, but least-loaded falls from 10 GPUs to 6 and balanced prefix-affinity from 10 to 5. The 2 s target is near the edge for those two |
+| **D3** | least-loaded needs more GPUs than round-robin because it sends a session's next request away from the replica that holds its history | ⛔ failed: at 8 to 10 GPUs least-loaded returns as often as round-robin or more, and computes no more prompt tokens. At 7 GPUs round-robin meets the target on all 20 seeds and least-loaded on none. Why is still open |
 
 ## If you have five minutes
 
-1. [Every registered test, and what happened](#every-registered-test-and-what-happened): 21 rows. 4 failed, and 6 held only in part.
+1. [Every registered test, and what happened](#every-registered-test-and-what-happened): 24 rows. 6 failed, and 6 held only in part.
 2. [The calibration report](artifacts/results/phase3_kaggle_t4/calibration_report.md): the prediction against the measurement, request by request, with the residual explained.
 3. [The finding, as a replication](#the-finding), next to the work that came first ([related work](#related-work-and-what-is-claimed)).
 4. [What one agent session costs](artifacts/results/session_cost/report.md) under each routing policy.
@@ -166,6 +169,9 @@ Of 21 rows, 11 held (H4 only in an amended form), 4 failed, and 6 held in part o
 | Round-robin, two-part target | 14 T4s, 834 tokens, ₹0.126 | [`session_cost.json`](artifacts/results/session_cost/session_cost.json) | `scripts/session_cost.py` | `eac9db9` |
 | Least-loaded, two-part target | 13 T4s, 787 tokens, ₹0.118 | [`session_cost.json`](artifacts/results/session_cost/session_cost.json) | `scripts/session_cost.py` | `eac9db9` |
 | S1's rupee rule outside its registered cell | more than 10% off in 5 of 83 cells | [`session_cost.json`](artifacts/results/session_cost/session_cost.json) | `scripts/session_cost.py` | `eac9db9` |
+| The session cost table's cell on a trace ten times as long (D1) | 6, 8, 12 and 9 GPUs | [`headline_checks.json`](artifacts/results/headline_checks/headline_checks.json) | `scripts/run_headline_checks.py` | `4cde107` |
+| The same cell at a 4 s target instead of 2 s (D2) | least-loaded 10 to 6 GPUs, balanced prefix-affinity 10 to 5 | [`headline_checks.json`](artifacts/results/headline_checks/headline_checks.json) | `scripts/run_headline_checks.py` | `4cde107` |
+| Least-loaded against round-robin at 7 GPUs, 20 seeds (D3) | round-robin on 20 of 20 seeds, least-loaded on 0 | [`headline_checks.json`](artifacts/results/headline_checks/headline_checks.json) | `scripts/run_headline_checks.py` | `4cde107` |
 | Memory for the block hashes of a 100× trace | 537 MiB for 80,000 requests | [`scale.json`](artifacts/results/scale/scale.json) | `scripts/measure_scale.py` | `fde6cf6` |
 | A public trace replayed whole, at its recorded size (L1) | 739 sessions, 53,967 requests, 7.8 billion prompt tokens | [`l1.json`](artifacts/results/l1_agentx_full/l1.json) | `scripts/run_l1.py` | `07d0913` |
 | At that size, one replica that never evicts against the raw file (L1a) | 53,967 of 53,967 requests exact | [`l1.json`](artifacts/results/l1_agentx_full/l1.json) | `scripts/run_l1.py` | `07d0913` |
@@ -525,7 +531,7 @@ Each question has its answer with a number, and the place where that answer stop
 | 7 | Rupees per what, and over what time? | Per agent session in the cost table near the top. Per 1,000 requests that met the target on the demo page and in `kvsim replay`. Both for a T4 at $0.526 an hour and ₹95.87 a dollar, cited and dated in `configs/cost_model.yaml` | Counted over the whole run of a short trace. A service that ran all day would pay about a quarter less |
 | 8 | Real traffic? | Three public traces, each test registered before it ran. One of them (AgentX, 739 coding-agent sessions) was also replayed whole, at its recorded size. The cache model served exactly what the raw file allows. With 1 Mi tokens of cache per replica, round-robin computed 46.64% of the prompt tokens again, and session-sticky 1.32% (L1) | The time-based tests ran on traces scaled down 16 to 64 times. R1 failed twice, R2 could not be tested on the checked timing model, and R3 held in 2 of 4 rules. The full-size replay has no timing, because no GPU here was timed on prompts that long |
 | 9 | What breaks first at 100×? | Memory for block hashes: 537 MiB for 80,000 requests, before the simulation starts | Whether many real replicas stay matched cannot be answered on a CPU. Two live replicas are the most that was measured |
-| 10 | Can I rebuild your tables myself? | `python scripts/reproduce.py`: twenty-one steps, about 13 minutes on a laptop. Every file a step writes is compared with the committed one | It runs the analysis of each GPU run again, on the raw files stored here. It cannot repeat a GPU measurement. Not covered yet: the first two sweeps, H6, the scale test, the real-trace runs, and the stored grids that some analyses start from |
+| 10 | Can I rebuild your tables myself? | `python scripts/reproduce.py`: twenty-two steps, about 16 minutes on a laptop. Every file a step writes is compared with the committed one | It runs the analysis of each GPU run again, on the raw files stored here. It cannot repeat a GPU measurement. Not covered yet: the first two sweeps, H6, the scale test, the real-trace runs, and the stored grids that some analyses start from |
 
 </details>
 
@@ -1040,12 +1046,12 @@ with round-robin and with balanced prefix-affinity.
 ## Reproducibility
 
 **One command checks it.** `python scripts/reproduce.py` copies the files of the repository to a
-temporary folder and runs twenty-one steps there. It compares every file a step writes with the
+temporary folder and runs twenty-two steps there. It compares every file a step writes with the
 committed one. The steps cover the analysis of each GPU run (from the raw files it left here), the
-grid behind the finding, the session cost table, the analyses made after results were seen, and
-the evidence ledger. It needs a clone of this repository and numpy
-(`pip install -e ".[analysis]"`). It takes about 13 minutes on a 12-thread laptop. `--quick`
-leaves out the three slow steps and takes about a minute. Text and whole numbers must be equal.
+grid behind the finding, the session cost table, the three headline checks, the analyses made
+after results were seen, and the evidence ledger. It needs a clone of this repository and numpy
+(`pip install -e ".[analysis]"`). It takes about 16 minutes on a 12-thread laptop. `--quick`
+leaves out the four slow steps and takes about a minute. Text and whole numbers must be equal.
 Other numbers must agree to twelve digits. Three steps fit a line with numpy, and the last digits
 of a fit depend on the CPU and on numpy's version. The tool says where that happens. Fields
 that say when and where a file was made are left out of the comparison. Where the script makes one

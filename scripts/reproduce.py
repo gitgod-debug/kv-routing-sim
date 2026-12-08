@@ -91,6 +91,8 @@ STEPS = (
     Step("the grid behind the finding and the demo page (H2b on the checked timing model)",
          ("scripts/build_grid.py", "--source", "h2b_c2"), slow=True),
     Step("what one agent session costs (S1)", ("scripts/session_cost.py",), slow=True),
+    Step("three questions about the session cost table's cell (D1, D2, D3)",
+         ("scripts/run_headline_checks.py",), slow=True),
     # Analyses made after their results were seen. Each is quick, and none was covered until one
     # of them was found stale: a stored file that no check runs again can drift unseen.
     Step("Phase 3's two limits, measured (post hoc)", ("scripts/phase3_posthoc.py",),

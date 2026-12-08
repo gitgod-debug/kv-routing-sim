@@ -200,6 +200,26 @@ ROWS = [
     Row("S1's rupee rule outside its registered cell", "more than 10% off in 5 of 83 cells",
         f"{RESULTS}/session_cost/session_cost.json", "scripts/session_cost.py",
         lambda d: f"more than 10% off in {_rule_outside_its_cell(d)}"),
+    Row("The session cost table's cell on a trace ten times as long (D1)",
+        "6, 8, 12 and 9 GPUs",
+        f"{RESULTS}/headline_checks/headline_checks.json", "scripts/run_headline_checks.py",
+        lambda d: "{session-sticky}, {round-robin}, {least-loaded} and {balanced} GPUs".format(
+            **{**d["d1"]["counts"]["long_after_warmup"],
+               "balanced": d["d1"]["counts"]["long_after_warmup"]["radix-affinity-balanced@16"]})),
+    Row("The same cell at a 4 s target instead of 2 s (D2)",
+        "least-loaded 10 to 6 GPUs, balanced prefix-affinity 10 to 5",
+        f"{RESULTS}/headline_checks/headline_checks.json", "scripts/run_headline_checks.py",
+        lambda d: "least-loaded {} to {} GPUs, balanced prefix-affinity {} to {}".format(
+            *(d["d2"]["counts"]["short"][t][p] for p in ("least-loaded",
+                                                         "radix-affinity-balanced@16")
+              for t in ("2000", "4000")))),
+    Row("Least-loaded against round-robin at 7 GPUs, 20 seeds (D3)",
+        "round-robin on 20 of 20 seeds, least-loaded on 0",
+        f"{RESULTS}/headline_checks/headline_checks.json", "scripts/run_headline_checks.py",
+        lambda d: "round-robin on {} of 20 seeds, least-loaded on {}".format(
+            *(sum(p <= d["d3"]["decision"]["target_ms"]
+                  for p in d["d3"]["rows"][policy]["7"]["p95_ms_by_seed"])
+              for policy in ("round-robin", "least-loaded")))),
     Row("Memory for the block hashes of a 100× trace", "537 MiB for 80,000 requests",
         f"{RESULTS}/scale/scale.json", "scripts/measure_scale.py",
         lambda d: "{:.0f} MiB for {:,} requests".format(*next(
