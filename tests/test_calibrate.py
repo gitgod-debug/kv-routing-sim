@@ -928,9 +928,10 @@ def test_a_cell_whose_requests_did_not_run_together_is_refused():
     with pytest.raises(CalibrationError) as caught:
         calibrate(_BatchOf(4), **SMALL, **QUIET)
     message = str(caught.value)
-    assert "decode cell (8 at once, 32 prompt tokens): only 4 of the 8 requests ran together" \
+    assert "decode cell (8 at once, 32 prompt tokens): its 8 requests never decoded all at the " \
+        "same time, in two tries. 4 of them had their first token before any had its last." \
         in message
-    assert "Pass --max-num-seqs with the engine's own value" in message
+    assert "pass --max-num-seqs with the engine's own value" in message
     # With the limit given, the cells stay within it and the run is calibrated.
     _, ok = calibrate(_BatchOf(4), max_num_seqs=4, **SMALL, **QUIET)
     assert ok
@@ -1118,3 +1119,133 @@ def test_answers_handed_over_whole_are_called_that_and_not_requests_that_waited(
         calibrate(_AllAtTheEnd(), **SMALL, **QUIET)
     assert "did not arrive one by one" in str(caught.value)
     assert "ran together" not in str(caught.value)
+
+
+
+# What the third review found: a prefill budget per step, a remote engine, a failed first request.
+
+
+class _Staggered(_Scripted):
+    """An engine that reads each prompt of a decode cell in two steps of its own, one prompt
+    after another, as vLLM does when its limit on prompt tokens per step is below the cell's.
+    A step that prefills takes `prefill_s`, a step that only decodes `step_s`. Request k of a cell
+    has its first token at the end of step 2(k + 1), and one more token at the end of each step
+    after that."""
+
+    def __init__(self, prefill_s=0.010, step_s=0.004, **kwargs):
+        super().__init__(**kwargs)
+        self.prefill_s, self.step_s, self.in_cell = prefill_s, step_s, 0
+        self.cell_size = 1  # the test sets it before each cell
+
+    def request(self, method, path, body=None, timeout=30.0):
+        if path.split("?")[0] == "/metrics":
+            self.in_cell = 0
+        return super().request(method, path, body, timeout)
+
+    def stream(self, model, ids, max_tokens):
+        rec = super().stream(model, ids, max_tokens)
+        if threading.current_thread() is threading.main_thread():
+            return rec
+        with self.lock:
+            k = self.in_cell
+            self.in_cell += 1
+        b = self.cell_size
+
+        def end_of(step):  # steps 1 to 2b prefill, the ones after only decode
+            return (self.cell_start + min(step, 2 * b) * self.prefill_s
+                    + max(0, step - 2 * b) * self.step_s)
+
+        chunks = [end_of(2 * (k + 1) + j) for j in range(max_tokens)]
+        with self.lock:
+            self.clock = max(self.clock, chunks[-1] + 1.0)
+        return {**rec, "t_send": self.cell_start, "t_first": chunks[0], "t_last": chunks[-1],
+                "t_chunks": chunks}
+
+
+def test_a_cell_whose_prompts_are_read_over_several_steps_is_timed_on_its_decode_steps(
+        monkeypatch):
+    """With a limit on prompt tokens per step the requests of a cell start steps apart, and a
+    request was timed from its own token 8, over steps that still prefilled others. The context
+    term came out at 0.4 to 1.35 times the truth, and the profile was calibrated."""
+    from kv_routing_sim.calib import calibrate as lib
+
+    engine = _Staggered()
+    real = lib.measure_decode
+
+    def per_cell(*args, **kw):
+        rows = []
+        for L, b in lib.decode_cells(args[1], kw["batches"], kw["contexts"],
+                                     kw["output_tokens"]):
+            engine.cell_size = b
+            rows += real(*args, **{**kw, "batches": (b,), "contexts": (L,), "reps": 1})
+        return rows
+
+    monkeypatch.setattr(lib, "measure_decode", per_cell)
+    monkeypatch.setattr(lib, "check_plan", lambda *a, **k: None)
+    profile, ok = calibrate(engine, **{**SMALL, "reps": 1}, **QUIET)
+    assert ok
+    cells = profile["_source"]["decode_cells"]
+    assert {c["batch"] for c in cells} == {1, 2, 4, 8}
+    # Every cell is timed on steps that only decode, also the cell of 8, whose last request
+    # starts at step 16 while its first is timed from step 10.
+    assert all(c["step_s"] == pytest.approx(0.004, rel=1e-6) for c in cells)
+    assert profile["decode_base_s"] == pytest.approx(0.004, rel=0.02)
+
+    # With too few tokens for a span in which all decode, the run stops and names the causes.
+    engine = _Staggered()
+    with pytest.raises(CalibrationError) as caught:
+        calibrate(engine, **{**SMALL, "reps": 1, "decode_tokens": 10}, **QUIET)
+    message = str(caught.value)
+    assert "never decoded all at the same time" in message
+    assert "max_num_batched_tokens" in message and "give more --decode-tokens" in message
+    assert "pass --max-num-seqs" in message
+
+
+class _Remote(_Scripted):
+    """An engine on another machine: every request takes `network_s` more, /health too."""
+
+    def __init__(self, network_s=0.05, **kwargs):
+        super().__init__(**kwargs)
+        self.network_s = network_s
+
+    def request(self, method, path, body=None, timeout=30.0):
+        import time
+
+        if path.split("?")[0] == "/health":
+            time.sleep(self.network_s)
+        return super().request(method, path, body, timeout)
+
+    def stream(self, model, ids, max_tokens):
+        rec = super().stream(model, ids, max_tokens)
+        shift = self.network_s
+        return {**rec, "t_first": rec["t_first"] + shift, "t_last": rec["t_last"] + shift,
+                "t_chunks": [t + shift for t in rec["t_chunks"]]}
+
+
+def test_the_network_round_trip_is_not_fitted_as_prefill_time():
+    """With 150 ms to a remote engine the fixed cost of a prefill came out at 0.15 s, and replay
+    sized twice the fleet."""
+    near, ok = calibrate(_Scripted(), **SMALL, **QUIET)
+    far, ok_far = calibrate(_Remote(0.05), **SMALL, **QUIET)
+    assert ok and ok_far
+    assert far["_source"]["network_round_trip_s"] == pytest.approx(0.05, abs=0.01)
+    assert far["prefill_base_s"] == pytest.approx(near["prefill_base_s"], abs=0.005)
+    assert far["prefill_per_token_s"] == pytest.approx(near["prefill_per_token_s"], rel=0.2)
+
+
+class _FirstFails(_Scripted):
+    """The first completion is answered with HTTP 503, as by an engine still starting."""
+
+    def stream(self, model, ids, max_tokens):
+        rec = super().stream(model, ids, max_tokens)
+        if not getattr(self, "failed", False):
+            self.failed = True
+            return {**rec, "error": "HTTP 503: not ready"}
+        return rec
+
+
+def test_a_failed_first_request_stops_the_run_at_once():
+    """The warm-up was not checked: the run timed everything and then blamed a second engine."""
+    with pytest.raises(CalibrationError, match="the first request to the engine failed: HTTP "
+                                               "503: not ready"):
+        calibrate(_FirstFails(), **SMALL, **QUIET)

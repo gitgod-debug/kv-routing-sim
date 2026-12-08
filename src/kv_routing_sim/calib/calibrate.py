@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import datetime
 import http.client
+import itertools
 import json
 import random
 import re
@@ -213,6 +214,19 @@ class Engine:
             # HTTPException: the stream ended before the response did (IncompleteRead).
             rec["error"] = repr(exc)
         return rec
+
+
+def network_round_trip(engine: Engine, tries: int = 5) -> float:
+    """The least time of a few `GET /health`: how long a request takes to reach the engine and
+    come back, connection included, with almost no work by the engine. The least of a few never
+    takes off more than the network costs."""
+    times = []
+    for _ in range(tries):
+        start = time.perf_counter()
+        code, _ = engine.request("GET", "/health")
+        if code == 200:
+            times.append(time.perf_counter() - start)
+    return min(times, default=0.0)
 
 
 def settled_metrics(engine: Engine, *, max_wait_s: float = 180.0) -> str:
@@ -467,7 +481,8 @@ def measure_prefill(engine: Engine, info: EngineInfo, rng: random.Random, *,
                     cached: tuple[int, ...] = (), new: tuple[int, ...] = (),
                     notes: list[str] | None = None,
                     cold_check: bool = False,
-                    log: Callable[[str], None] | None = None) -> list[dict[str, float]]:
+                    log: Callable[[str], None] | None = None,
+                    network_s: float = 0.0) -> list[dict[str, float]]:
     """Measure TTFT from sequential prompts with one output token.
 
     Cold prompts of each length come first, then `new` tokens after each `cached` prefix, which a
@@ -480,6 +495,10 @@ def measure_prefill(engine: Engine, info: EngineInfo, rng: random.Random, *,
     is also checked on the engine's hit counter, for an engine that reports no cached tokens per
     request.
 
+    `network_s` is the time a request takes to reach the engine and come back (see
+    `network_round_trip`). It is taken off every time to first token: on a remote engine it would
+    otherwise be fitted as a fixed cost of the GPU.
+
     Returns:
         One dict per request with "rep", "prompt_tokens", "uncached_tokens" and "ttft_s".
     """
@@ -487,7 +506,9 @@ def measure_prefill(engine: Engine, info: EngineInfo, rng: random.Random, *,
     lengths = tuple(sorted({min(n, cap) for n in lengths if n > 0}))
     prefixes = tuple(sorted({c - c % info.block_size for c in cached if c >= info.block_size}))
     for _ in range(2):  # warm-up: first requests after start-up pay one-off costs
-        engine.stream(info.model, _prompt(rng, 32, token_range), 1)
+        why = _check(engine.stream(info.model, _prompt(rng, 32, token_range), 1), 32, 1)
+        if why:
+            raise CalibrationError(f"the first request to the engine failed: {why}")
 
     def timed(ids: list[int], assumed_cached: int, what: str, rep: int) -> dict[str, float]:
         rec = engine.stream(info.model, ids, 1)
@@ -502,7 +523,7 @@ def measure_prefill(engine: Engine, info: EngineInfo, rng: random.Random, *,
                          "(--enable-prompt-tokens-details); each warmed prefix was assumed cached")
         hit = assumed_cached if reported is None else reported
         return {"rep": rep, "prompt_tokens": len(ids), "uncached_tokens": len(ids) - hit,
-                "ttft_s": rec["t_first"] - rec["t_send"]}
+                "ttft_s": max(0.0, rec["t_first"] - rec["t_send"] - network_s)}
 
     points = []
     pairs = sum(1 for c in prefixes for n in new if n > 0 and c + n <= cap)
@@ -558,14 +579,37 @@ def decode_cells(info: EngineInfo, batches: tuple[int, ...], contexts: tuple[int
 
 
 def _together(recs: list[dict[str, Any]]) -> int:
-    """How many requests of a cell had their first token before any of them had its last.
-
-    Requests that run in one batch all start within the first steps. One that gets its first
-    token only after another has finished was waiting: the engine's limit on requests in a
-    batch, or a limit on connections in front of it, is below the size of the cell.
-    """
+    """How many requests of a cell had their first token before any of them had its last."""
     first_end = min(r["t_chunks"][-1] for r in recs)
     return sum(r["t_first"] <= first_end for r in recs)
+
+
+def _common_steps(recs: list[dict[str, Any]], skip: int) -> list[float]:
+    """Each request's mean step while every request of the cell decodes, where it has one.
+
+    The engine may read the prompts of a cell over several steps, when its limit on prompt
+    tokens per step is below the cell's tokens. Those steps prefill too and are longer, so a
+    request is timed only from the moment the last request of the cell had its first token, to
+    the moment the first one had its last. A request is never timed before its token `skip`. On
+    an engine that starts every request of the cell in its first steps this is the request's
+    whole answer from token `skip` on. Half a step of slack keeps the tokens of the step in
+    which the first request ends, which reach this machine microseconds apart.
+    """
+    all_started = max(r["t_first"] for r in recs)
+    first_done = min(r["t_chunks"][-1] for r in recs)
+    steps: list[float] = []
+    if all_started >= first_done:
+        return steps
+    for r in recs:
+        chunks = r["t_chunks"]
+        gaps = sorted(b - a for a, b in itertools.pairwise(chunks))
+        slack = gaps[len(gaps) // 2] / 2 if gaps else 0.0
+        start = max(skip, next((k for k, t in enumerate(chunks) if t >= all_started),
+                               len(chunks)))
+        end = max((k for k, t in enumerate(chunks) if t <= first_done + slack), default=-1)
+        if end > start:
+            steps.append((chunks[end] - chunks[start]) / (end - start))
+    return steps
 
 
 def _coalesced(chunks: list[float], skip: int) -> float:
@@ -606,9 +650,15 @@ def measure_decode(engine: Engine, info: EngineInfo, rng: random.Random, *,
             for attempt in (1, 2):
                 before = settled_metrics(engine)
                 prompts = [_prompt(rng, L, token_range) for _ in range(b)]
-                with ThreadPoolExecutor(max_workers=b) as pool:
-                    recs = list(pool.map(
-                        lambda ids: engine.stream(info.model, ids, output_tokens), prompts))
+                try:
+                    with ThreadPoolExecutor(max_workers=b) as pool:
+                        recs = list(pool.map(
+                            lambda ids: engine.stream(info.model, ids, output_tokens), prompts))
+                except RuntimeError as exc:  # "can't start new thread": too little memory
+                    raise CalibrationError(
+                        f"could not start the {b} requests of a decode cell at once ({exc}). "
+                        "Use smaller --decode-batches, or run where more memory is free."
+                    ) from None
                 for r in recs:
                     why = _check(r, L, output_tokens)
                     if why is None and len(r["t_chunks"]) != output_tokens:
@@ -618,8 +668,7 @@ def measure_decode(engine: Engine, info: EngineInfo, rng: random.Random, *,
                     if why:
                         raise CalibrationError(f"decode request ({b} at once, {L} prompt "
                                                f"tokens) failed: {why}")
-                together = _together(recs)
-                if together == b:
+                if _common_steps(recs, skip):
                     break
                 # A stream that was held back looks the same: each answer arrives at its end, so
                 # one "starts" after another has "ended". That is said as what it is.
@@ -628,13 +677,16 @@ def measure_decode(engine: Engine, info: EngineInfo, rng: random.Random, *,
                     raise CalibrationError(_HELD_BACK.format(sign=held_back))
                 if attempt == 2:
                     raise CalibrationError(
-                        f"decode cell ({b} at once, {L} prompt tokens): only {together} of the "
-                        f"{b} requests ran together, in two tries. The others got their first "
-                        "token after one of these had its last, so they waited: for a place in "
-                        f"the engine's batch (its max_num_seqs is below {b}), or for a "
-                        "connection (a limit in front of the engine). The cell's time would be "
-                        "that of a smaller batch. Pass --max-num-seqs with the engine's own "
-                        "value, which keeps --decode-batches within it.")
+                        f"decode cell ({b} at once, {L} prompt tokens): its {b} requests never "
+                        "decoded all at the same time, in two tries. "
+                        f"{_together(recs)} of them had their first token before any had its "
+                        "last. There are three causes, and this command cannot tell them apart. "
+                        "The engine reads the prompts over several steps, because its limit on "
+                        "prompt tokens in one step (max_num_batched_tokens) is below the cell's "
+                        f"{b * L:,}: then give more --decode-tokens, or smaller --decode-contexts "
+                        "or --decode-batches. Or its limit on requests in a batch (max_num_seqs) "
+                        f"is below {b}: then pass --max-num-seqs with the engine's own value. Or "
+                        "a limit on connections stands in front of the engine.")
             preemptions = _delta(before, settled_metrics(engine), "preemptions")
             rows.append({
                 "rep": rep, "batch": b, "context": L,
@@ -647,15 +699,20 @@ def measure_decode(engine: Engine, info: EngineInfo, rng: random.Random, *,
     return rows
 
 
-def _stream_facts(recs: list[dict[str, Any]], skip: int) -> dict[str, float]:
-    """A cell's decode step, and the two figures that show a stream that was held back."""
-    steps = [(r["t_chunks"][-1] - r["t_chunks"][skip]) / (len(r["t_chunks"]) - 1 - skip)
-             for r in recs]
+def _stream_facts(recs: list[dict[str, Any]], skip: int) -> dict[str, Any]:
+    """A cell's decode step, and the two figures that show a stream that was held back.
+
+    The step is the median over the requests that were timed (see `_common_steps`). The fit
+    takes every request at the mean position of tokens `skip` to the last: where the timed span
+    is shorter, the context is off by a few tokens.
+    """
+    steps = _common_steps(recs, skip)
     # How much of a request's time lies between its first and its last token. A stream that
     # something holds back and passes on in one piece has almost none there.
     shares = [(r["t_chunks"][-1] - r["t_chunks"][0])
               / max(r["t_chunks"][-1] - r["t_send"], 1e-12) for r in recs]
-    return {"step_s": statistics.median(steps),
+    return {"step_s": statistics.median(steps) if steps else None,
+            "requests_timed": len(steps),
             "token_time_share": round(statistics.median(shares), 6),
             "coalesced_gap_share": round(statistics.median(
                 _coalesced(r["t_chunks"], skip) for r in recs), 4)}
@@ -979,11 +1036,14 @@ def calibrate(engine: Engine, *, model: str | None = None, gpu: str | None = Non
     log(f"seed     {seed}" + (" (drawn for this run)" if drawn else ""))
 
     engine.log = log
+    network_s = network_round_trip(engine)
+    log(f"network  {network_s * 1e3:.1f} ms for a request to reach the engine and come back "
+        "(the least of 5), taken off every time to first token")
     prefill_notes: list[str] = []
     at_rest, sent_before = settled_metrics(engine), engine.prompt_tokens_sent
     prefill = measure_prefill(engine, info, rng, lengths=prefill_lengths, reps=reps,
                               token_range=token_range, cached=prefill_cached, new=prefill_new,
-                              notes=prefill_notes, cold_check=True, log=log)
+                              notes=prefill_notes, cold_check=True, log=log, network_s=network_s)
     decode = measure_decode(engine, info, rng, batches=decode_batches, contexts=decode_contexts,
                             output_tokens=decode_tokens, token_range=token_range, reps=reps,
                             log=log)
@@ -1122,6 +1182,7 @@ def calibrate(engine: Engine, *, model: str | None = None, gpu: str | None = Non
             "engine": asdict(info),
             "seed": seed,
             "max_error": max_error,
+            "network_round_trip_s": network_s,
             "prefill_fit": f["prefill_fit"],
             "decode_fit": f["decode_fit"],
             "decode_cells": decode,
