@@ -176,12 +176,16 @@ kvsim replay your-trace.jsonl --policies all --replicas 1-16 \
       const tied = A.policies.filter((n, p) => needed(k, l, p) === best.ri);  // best is one of them
       const count = A.replicas[best.ri];
       const cost = `₹${best.inr.toFixed(2)} per 1,000 requests that met the target`;
+      // Equal costs (one T4 routes every policy the same way) need no word about a gap.
+      const costs = tied.map((n) => cell(k, l, A.policies.indexOf(n), best.ri)[3]).filter((v) => v !== null);
+      const same = Math.max(...costs) - Math.min(...costs) < 0.005;
       msg = tied.length === 1
         ? `Use <strong>${nice(best.name)}</strong> on <strong>${t4s(count)}</strong>, at ${cost}.`
         : `<strong>${t4s(count)}</strong> ${count === 1 ? "is" : "are"} enough, with any of these ` +
-          `policies: ${tied.map(nice).join(" · ")}. The cheapest costs ${cost}. The same fleet ` +
-          `costs the same per hour. The small rupee gap between them comes from each run: how ` +
-          `many requests met the target and how long the run took to finish.`;
+          `policies: ${tied.map(nice).join(" · ")}. ` + (same ? `They all cost ${cost}.`
+            : `The cheapest costs ${cost}. The same fleet costs the same per hour. The small rupee ` +
+              `gap between them comes from each run: how many requests met the target and how ` +
+              `long the run took to finish.`);
       if (!tied.includes("round-robin")) {
         const rrNeed = needed(k, l, A.policies.indexOf("round-robin"));
         msg += rrNeed < 0 ? ` Round-robin does not hold the target on ${most}.`

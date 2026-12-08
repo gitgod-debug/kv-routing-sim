@@ -312,12 +312,21 @@
       const names = [...new Set(report.points.map((p) => p.policy))]
         .filter((name) => name === chosen.policy || tied.has(name))
         .map((name) => escapeHtml(labelOf(name)));
+      // Equal costs (one replica routes every policy the same way) need no word about a gap.
+      const costs = report.points
+        .filter((p) => p.n_replicas === chosen.n_replicas && (p.policy === chosen.policy || tied.has(p.policy)))
+        .map((p) => p.inr_per_1k_requests).filter((v) => v !== null && v !== undefined);
+      const same = costs.length > 0 && Math.max(...costs) - Math.min(...costs) < 0.005;
       $("answer").innerHTML = `<strong>${replicas(chosen.n_replicas)}</strong> ` +
         `${chosen.n_replicas === 1 ? "is" : "are"} enough, with any of these policies: ` +
-        `${names.join(" · ")}. The cheapest costs ${rupees(chosen.inr_per_1k_requests)} per 1,000 ` +
-        `requests that met the target. The same fleet costs the same per hour. The small rupee ` +
-        `gap between them comes from each run: how many requests met the target and how long ` +
-        `the run took to finish. The table shows how they differ in latency and hit rate.`;
+        `${names.join(" · ")}. ` + (same
+          ? `They all cost ${rupees(chosen.inr_per_1k_requests)} per 1,000 requests that met the target. `
+          : `The cheapest costs ${rupees(chosen.inr_per_1k_requests)} per 1,000 requests that met ` +
+            `the target. The same fleet costs the same per hour. The small rupee gap between them ` +
+            `comes from each run: how many requests met the target and how long the run took to ` +
+            `finish. `) +
+        // On one replica every policy routes the same way, so nothing in the table differs.
+        (chosen.n_replicas > 1 ? "The table shows how they differ in latency and hit rate." : "");
     } else if (chosen && chosen.meets_slo) {
       // With a per-token limit, that limit is part of the answer, so the banner shows both.
       const perToken = settings.tpot_slo_ms > 0 ? `, p95 per token ${milliseconds(chosen.p95_tpot_ms)}` : "";
